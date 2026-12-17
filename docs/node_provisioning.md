@@ -48,7 +48,7 @@ Nothing is wiped or restarted without a confirmation. Run the manager first, the
 | `./deploy.sh deploy` | any node (root) | Provision or adopt this node: name → cluster discovery/membership → background status service → manager infrastructure (manager only) → drives → roles & storage allocation → services → health check + heartbeat. |
 | `./deploy.sh restart` | any node (root) | Restart every Docker service running on this node, health-check services + drives, heartbeat the manager (workers). Requires a valid `node.json`. |
 | `./deploy.sh update` | any node (root) | Drift report, then walk the deploy steps with current values as defaults (keep / change / repair). Requires a valid `node.json`. |
-| `./deploy.sh release` | manager | The original deploy.sh: build + push images, redeploy the stack. Old flags (`--services`, `--deploy-only`, `--migrate`, `--registry`, `--tag`, `-y`) still work without the word `release`. |
+| `./deploy.sh release` | manager | The original deploy.sh: build + push images, redeploy the stack. Old flags (`--services`, `--deploy-only`, `--migrate`, `--registry`, `--tag`, `-y`) still work without the word `release`. These are **release-only**: `deploy`, `restart` and `update` take no options and refuse any (`deploy --migrate` used to silently skip the migration). |
 | `./deploy.sh` | | Interactive menu. |
 
 Global flags: `--test` (aliases `--dry-run`, `-n`), `--keep-sandbox`,

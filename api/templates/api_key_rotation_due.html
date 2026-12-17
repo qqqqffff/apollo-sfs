@@ -1,0 +1,65 @@
+{{/*
+  Template name : "api_key_rotation_due"
+  Trigger       : An SFS API key with "email me when rotated" on is within 7
+                  days of (or past) its rotation date — sent once per date.
+  Data fields   :
+    AppName, AppURL, Email string
+    KeyName, KeyPrefix     string
+    DueAt     string — rotation date, mm-dd-yyyy hh:mm UTC
+    StopsAt   string — rotation date + grace window: requests are rejected after
+    Overdue   bool
+    ManageURL string
+*/}}
+{{define "api_key_rotation_due"}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <title>API key rotation due — {{.AppName}}</title>
+</head>
+<body>
+  <div class="email-wrapper">
+    <div class="email-card">
+
+      {{template "header" .}}
+
+      <div class="email-body">
+        {{if .Overdue}}
+        <h1>Your API key is overdue for rotation</h1>
+        <p>
+          The API key <strong>{{.KeyName}}</strong> (<code>sfs_{{.KeyPrefix}}_…</code>)
+          was due for rotation on <strong>{{.DueAt}}</strong>.
+        </p>
+        {{else}}
+        <h1>Your API key is due for rotation soon</h1>
+        <p>
+          The API key <strong>{{.KeyName}}</strong> (<code>sfs_{{.KeyPrefix}}_…</code>)
+          is due for rotation on <strong>{{.DueAt}}</strong>.
+        </p>
+        {{end}}
+
+        <div class="alert alert-warning">
+          Its current secret keeps working until <strong>{{.StopsAt}}</strong>.
+          After that, requests made with it are rejected until the key is
+          rotated. Rotate it from the API keys page, or with
+          <code>POST /api/v1/sfs/api-key/rotate</code> using the current secret.
+        </div>
+
+        <div class="btn-wrapper">
+          <a href="{{.ManageURL}}" class="btn-primary">Manage API keys</a>
+        </div>
+
+        <p>
+          For security, we recommend rotating API keys at least every 90 days.
+        </p>
+      </div>
+
+      {{template "footer" .}}
+
+    </div>
+  </div>
+</body>
+</html>
+{{end}}

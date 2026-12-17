@@ -1,17 +1,24 @@
 package main
 
 import (
-	"fmt"
 	"log"
 	"os"
 	"strconv"
 	"strings"
+
+	"apollo-sfs.com/api/db"
 )
 
 type Config struct {
 	Port string
 
 	DatabaseDSN string
+	// DatabaseUser is the role DatabaseDSN logs in as; DatabaseLegacy is true
+	// when that is the bootstrap superuser (POSTGRES_API_PASSWORD unset).
+	DatabaseUser   string
+	DatabaseLegacy bool
+	// DatabaseRLSRole is the role ForUser transactions switch to.
+	DatabaseRLSRole string
 
 	KeycloakInternalURL string
 	// KeycloakPublicURL is Keycloak's browser-facing origin. Server-to-server
@@ -183,16 +190,17 @@ func loadConfig() Config {
 	paypalClientSecret := getEnv("PAYPAL_CLIENT_SECRET", "")
 	paypalWebhookID := getEnv("PAYPAL_WEBHOOK_ID", "")
 
+	dsn, dbUser, dbLegacy, err := db.AppDSN(os.Getenv)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+
 	return Config{
-		Port: getEnv("PORT", "8080"),
-		DatabaseDSN: fmt.Sprintf(
-			"host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-			requireEnv("POSTGRES_APP_HOST"),
-			getEnv("POSTGRES_APP_PORT", "5432"),
-			requireEnv("POSTGRES_APP_USER"),
-			requireEnv("POSTGRES_APP_PASSWORD"),
-			requireEnv("POSTGRES_APP_DB"),
-		),
+		Port:            getEnv("PORT", "8080"),
+		DatabaseDSN:     dsn,
+		DatabaseUser:    dbUser,
+		DatabaseLegacy:  dbLegacy,
+		DatabaseRLSRole: getEnv("POSTGRES_RLS_ROLE", db.DefaultRLSRole),
 
 		KeycloakInternalURL:  requireEnv("KEYCLOAK_INTERNAL_URL"),
 		KeycloakPublicURL:    requireHTTPSURL("KEYCLOAK_PUBLIC_URL"),

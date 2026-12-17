@@ -53,6 +53,30 @@ func integrationDB(t *testing.T) (*Queries, *sql.DB) {
 	return New(pool), pool
 }
 
+// integrationAPIDB is integrationDB plus a pool logged in the way the API is
+// in production since migration 067: as the non-superuser apollo_api, with
+// ForUser transactions switched to apollo_api_rls so row-level security is
+// enforced. It returns that Queries/pool and the superuser pool for setup.
+func integrationAPIDB(t *testing.T) (*Queries, *sql.DB, *sql.DB) {
+	t.Helper()
+	_, super := integrationDB(t)
+	var name string
+	if err := super.QueryRow(`SELECT current_database()`).Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, super, `ALTER ROLE apollo_api WITH LOGIN PASSWORD 'it-api-password'`)
+	api, err := sql.Open("postgres", os.Getenv("APOLLO_TEST_PG")+" dbname="+name+" user=apollo_api password=it-api-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { api.Close() })
+	q := New(api)
+	if err := q.SetupRoles(context.Background(), "integration", DefaultRLSRole, true); err != nil {
+		t.Fatalf("SetupRoles as apollo_api: %v", err)
+	}
+	return q, api, super
+}
+
 func mustExec(t *testing.T, pool *sql.DB, q string, args ...any) {
 	t.Helper()
 	if _, err := pool.Exec(q, args...); err != nil {

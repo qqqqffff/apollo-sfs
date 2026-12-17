@@ -218,7 +218,7 @@ func (q *Queries) MergeUsers(ctx context.Context, p MergeUsersParams) error {
 		return fmt.Errorf("MergeUsers: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	tq := &Queries{db: tx, pool: q.pool}
+	tq := &Queries{db: tx, pool: q.pool, rlsRole: q.rlsRole}
 
 	// Lock every row for the duration, so a concurrent upload's
 	// storage_used_bytes update can't land on a row that's about to go.

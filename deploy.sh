@@ -91,6 +91,16 @@ if [[ -z "$SUBCMD" && ${#SUB_ARGS[@]} -gt 0 ]]; then
   usage
   exit 2
 fi
+# deploy / restart / update take no options of their own — refuse leftovers
+# instead of silently ignoring them (`deploy --migrate` used to run a deploy
+# WITHOUT migrating).
+if [[ "$SUBCMD" == deploy || "$SUBCMD" == restart || "$SUBCMD" == update ]] && ((${#SUB_ARGS[@]})); then
+  echo "'$SUBCMD' does not take: ${SUB_ARGS[*]}" >&2
+  if [[ " ${SUB_ARGS[*]} " == *" --migrate "* || " ${SUB_ARGS[*]} " == *" --services"* ]]; then
+    echo "Build/push/migrate options belong to release, e.g.: ./deploy.sh release --migrate --services api" >&2
+  fi
+  exit 2
+fi
 if [[ $TEST_MODE != 1 && ( -n "$TEST_NODE_JSON" || -n "${APOLLO_DEPLOY_FIXTURES:-}" || ${#TEST_STATE[@]} -gt 0 || "$SUBCMD" == _step ) ]]; then
   echo "--node-json, --fixtures, --state and _step are only allowed together with --test." >&2
   exit 2

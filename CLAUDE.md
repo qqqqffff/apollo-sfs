@@ -123,7 +123,8 @@ All secrets live in `.env` (never commit this file). Key groups:
 
 | Prefix | Purpose |
 |--------|---------|
-| `POSTGRES_APP_*` | App PostgreSQL credentials |
+| `POSTGRES_APP_*` | App PostgreSQL bootstrap (superuser) credentials — migrations/backups only, not given to any service |
+| `POSTGRES_API_PASSWORD` | Password of `apollo_api`, the non-superuser role `api` and `node-metrics-ingest` log in as (set on the role by `db/apply-migrations.sh`; see `db/CLAUDE.md` → Database roles) |
 | `POSTGRES_KC_*` | Keycloak PostgreSQL credentials |
 | `MINIO_*` | MinIO root credentials and bucket name |
 | `KEYCLOAK_*` | Realm, client, admin, and public URL |

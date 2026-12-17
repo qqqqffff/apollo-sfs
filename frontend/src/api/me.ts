@@ -68,6 +68,14 @@ export function updateBackupReminderPreference(enabled: boolean) {
   })
 }
 
+// updateAPIKeyGracePreference sets how long a rotated-out SFS API key secret
+// keeps working: 0 (immediately) to 30 days. Premium-only.
+export function updateAPIKeyGracePreference(days: number) {
+  return put<UserPreferences>('/me/preferences/api-key-grace', {
+    api_key_grace_days: days,
+  })
+}
+
 // updateDefaultDrive sets the drive (server & tier) the file browser lands on
 // for a multi-drive user. Pass null to clear it. The drive must be one of the
 // user's own allocations.

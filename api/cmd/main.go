@@ -47,6 +47,12 @@ func main() {
 	defer pool.Close()
 
 	queries := db.New(pool)
+	// Log the login role and make ForUser transactions run as the RLS role.
+	// Fatal outside legacy mode: a deploy that can't enforce row-level
+	// security must not come up looking healthy.
+	if err := queries.SetupRoles(context.Background(), "api", cfg.DatabaseRLSRole, !cfg.DatabaseLegacy); err != nil {
+		log.Fatalf("database roles: %v (connected as %s — run ./db/apply-migrations.sh so migration 067 creates the roles and sets POSTGRES_API_PASSWORD)", err, cfg.DatabaseUser)
+	}
 
 	// ── Keycloak OIDC ────────────────────────────────────────────────────────
 	// The discovery document and JWKS are fetched from the internal Docker URL
@@ -288,6 +294,10 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 	uploadStore := services.NewUploadSessionStore()
 	presignSvc := services.NewPresignService(cfg.PresignSecret)
 	apiKeySvc := services.NewAPIKeyService(queries, []byte(cfg.SFSAPIKeyPepper))
+	// Rotation / rotation-due / rate-limit / weekly-usage emails link back to
+	// the API keys page on the public site.
+	apiKeySvc.SetNotifier(emailSvc, cfg.AppBaseURL)
+	go apiKeySvc.NotificationLoop(context.Background(), 15*time.Minute)
 	apiKeyMW := middleware.NewAPIKeyMiddleware(apiKeySvc)
 
 	h := routes.NewHandler(queries, fileSvc, folderSvc, inviteSvc, favSvc, authSvc, uploadStore, emailSvc, presignSvc, cfg.TurnstileSecretKey)
@@ -326,6 +336,7 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 		StandardEndpoint: cfg.MinIOStandardEndpoint,
 	})
 	sfsHandler := sfs.NewHandler(queries, fileSvc, presignSvc, apiKeySvc)
+	sfsHandler.SetKeyManager(apiKeySvc)
 	fileServerLinkSvc := services.NewFileServerLinkService(queries, authSvc, emailSvc, cfg.AppBaseURL)
 	routes.SetFileServerLinkService(h, fileServerLinkSvc)
 	routes.SetEmailBackupService(h, services.NewEmailBackupService(queries, fileSvc, folderSvc))
@@ -485,15 +496,27 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 	// mw.RateLimit() runs first (anti-stuffing, shared per-IP); the per-key
 	// limit (owner-configurable up to 1000/min) runs after RequireAPIKey
 	// since it needs the resolved key row.
-	sfsGroup := v1.Group("/sfs")
-	sfsGroup.Use(mw.RateLimit(), apiKeyMW.RequireAPIKey(), failures.Middleware(), apiKeyMW.RequirePremiumAPI(), apiKeyMW.RequireKeyRateLimit())
+	sfsGroup := v1.Group("/sfs/buckets")
+	sfsGroup.Use(mw.RateLimit(), apiKeyMW.RequireAPIKey(), failures.Middleware(), apiKeyMW.RequirePremiumAPI(), apiKeyMW.RequireKeyRateLimit(), apiKeyMW.RecordKeyUsage())
 	{
-		sfsGroup.POST("/buckets/:bucket_id/put", sfsHandler.Put)
-		sfsGroup.POST("/buckets/:bucket_id/get", sfsHandler.Get)
-		sfsGroup.POST("/buckets/:bucket_id/head", sfsHandler.Head)
-		sfsGroup.POST("/buckets/:bucket_id/delete", sfsHandler.Delete)
-		sfsGroup.POST("/buckets/:bucket_id/list", sfsHandler.List)
-		sfsGroup.POST("/buckets/:bucket_id/move", sfsHandler.Move)
+		sfsGroup.POST("/:bucket_id/put", sfsHandler.Put)
+		sfsGroup.POST("/:bucket_id/get", sfsHandler.Get)
+		sfsGroup.POST("/:bucket_id/head", sfsHandler.Head)
+		sfsGroup.POST("/:bucket_id/delete", sfsHandler.Delete)
+		sfsGroup.POST("/:bucket_id/list", sfsHandler.List)
+		sfsGroup.POST("/:bucket_id/move", sfsHandler.Move)
+	}
+	// Key self-management: the key in the Authorization header acts on
+	// itself. A paused key still authenticates here (so /enable can work);
+	// each handler decides what a paused key or rotated-out secret may do.
+	sfsKeyGroup := v1.Group("/sfs/api-key")
+	sfsKeyGroup.Use(mw.RateLimit(), apiKeyMW.RequireAPIKeyAllowDisabled(), failures.Middleware(), apiKeyMW.RequirePremiumAPI(), apiKeyMW.RequireKeyRateLimit(), apiKeyMW.RecordKeyUsage())
+	{
+		sfsKeyGroup.POST("/rotate", sfsHandler.RotateKey)
+		sfsKeyGroup.POST("/enable", sfsHandler.EnableKey)
+		sfsKeyGroup.POST("/disable", sfsHandler.DisableKey)
+		sfsKeyGroup.GET("/info", sfsHandler.GetKeyInfo)
+		sfsKeyGroup.POST("/info", sfsHandler.UpdateKeyInfo)
 	}
 
 	// ── File-server mounts (WebDAV, premium) ─────────────────────────────────
@@ -649,6 +672,9 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 		protected.POST("/me/api-keys", h.CreateAPIKey)
 		protected.PATCH("/me/api-keys/:id", h.UpdateAPIKey)
 		protected.DELETE("/me/api-keys/:id", h.RevokeAPIKey)
+		protected.POST("/me/api-keys/:id/rotate", h.RotateAPIKey)
+		protected.PUT("/me/api-keys/:id/disabled", h.SetAPIKeyDisabled)
+		protected.GET("/me/api-keys/:id/usage", h.GetAPIKeyUsage)
 
 		// File-server mount links (premium WebDAV feature). Premium users
 		// only; non-premium callers receive 402 from the handler. The DAV
@@ -735,6 +761,7 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 			premiumGroup.GET("/folders/:folder_id/media/ids", h.GetMediaFolderFileIDs)
 			premiumGroup.PUT("/me/preferences", h.UpdatePreferences)
 			premiumGroup.PUT("/me/preferences/backup-reminder", h.UpdateBackupReminderPreference)
+			premiumGroup.PUT("/me/preferences/api-key-grace", h.UpdateAPIKeyGracePreference)
 			premiumGroup.POST("/collections/:collection_id/items/:file_id", h.CopyFileToCollection)
 			premiumGroup.PATCH("/collections/:collection_id/items/:file_id/move", h.MoveCollectionItem)
 			premiumGroup.DELETE("/collections/:collection_id/items/:file_id", h.RemoveFileFromCollection)

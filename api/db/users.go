@@ -3,9 +3,11 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/lib/pq"
 
 	"apollo-sfs.com/api/models"
@@ -384,13 +386,14 @@ func scanUserWithBanRow(rows *sql.Rows) (*models.User, error) {
 // When the sync leaves the user non-premium, any file-server mount links they
 // own are destroyed in the same statement, so a cancelled membership loses
 // DAV upload/download access on their next authenticated request.
-func (q *Queries) UpdateLastSeenAt(ctx context.Context, username string, isAdmin, isPremium bool) error {
+func (q *Queries) UpdateLastSeenAt(ctx context.Context, username string, keycloakID uuid.UUID, isAdmin, isPremium bool) error {
 	_, err := q.db.ExecContext(ctx, `
 		WITH updated AS (
 			UPDATE users
 			SET last_seen_at       = NOW(),
 			    is_admin           = $2,
 			    is_premium         = $3,
+			    keycloak_id        = COALESCE($4, keycloak_id),
 			    premium_granted_at = CASE
 			                            WHEN $3 AND premium_granted_at IS NULL THEN NOW()
 			                            ELSE premium_granted_at
@@ -401,7 +404,7 @@ func (q *Queries) UpdateLastSeenAt(ctx context.Context, username string, isAdmin
 		DELETE FROM file_server_links fsl
 		USING updated u
 		WHERE fsl.username = u.username AND NOT $3
-	`, username, isAdmin, isPremium)
+	`, username, isAdmin, isPremium, nilIfZeroUUID(keycloakID))
 	if err != nil {
 		return fmt.Errorf("UpdateLastSeenAt %q: %w", username, err)
 	}
@@ -458,7 +461,7 @@ func (q *Queries) UpdateUsername(ctx context.Context, oldUsername, newUsername s
 		return fmt.Errorf("UpdateUsername: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := (&Queries{db: tx, pool: q.pool}).renameUser(ctx, oldUsername, newUsername); err != nil {
+	if err := (&Queries{db: tx, pool: q.pool, rlsRole: q.rlsRole}).renameUser(ctx, oldUsername, newUsername); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -708,4 +711,36 @@ func (q *Queries) DeleteAllUserFolders(ctx context.Context, username string) err
 		return fmt.Errorf("DeleteAllUserFolders %q: %w", username, err)
 	}
 	return nil
+}
+
+// nilIfZeroUUID maps uuid.Nil to SQL NULL.
+func nilIfZeroUUID(id uuid.UUID) any {
+	if id == uuid.Nil {
+		return nil
+	}
+	return id
+}
+
+// ErrUserIDUnknown means the account's Keycloak id isn't recorded yet and its
+// username isn't one: a renamed user who hasn't signed in since migration 068.
+var ErrUserIDUnknown = errors.New("user's Keycloak id is not recorded yet")
+
+// ResolveUserID returns the Keycloak subject UUID that owns username's files
+// and folders — what ForUser and every user_id column expect. It prefers the
+// recorded keycloak_id; failing that, a username that is itself a UUID (never
+// renamed) is its own id. Requests authenticated only by an API key have just
+// the username, so they must come through here, never uuid.Parse(username).
+func (q *Queries) ResolveUserID(ctx context.Context, username string) (uuid.UUID, error) {
+	var id uuid.NullUUID
+	err := q.db.QueryRowContext(ctx, `SELECT keycloak_id FROM users WHERE username = $1`, username).Scan(&id)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("ResolveUserID %q: %w", username, err)
+	}
+	if id.Valid {
+		return id.UUID, nil
+	}
+	if parsed, perr := uuid.Parse(username); perr == nil {
+		return parsed, nil
+	}
+	return uuid.Nil, ErrUserIDUnknown
 }

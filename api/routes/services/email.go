@@ -619,6 +619,121 @@ func (s *EmailService) SendFileServerLocationVerification(
 
 // ── Background worker ─────────────────────────────────────────────────────────
 
+// ── SFS API key emails ────────────────────────────────────────────────────────
+
+// apiKeyTime renders a timestamp for API key emails: mm-dd-yyyy hh:mm UTC,
+// matching the mm-dd-yyyy dates on the API keys page.
+func apiKeyTime(t time.Time) string {
+	return t.UTC().Format("01-02-2006 15:04") + " UTC"
+}
+
+func apiKeyTimePtr(t *time.Time, none string) string {
+	if t == nil {
+		return none
+	}
+	return apiKeyTime(*t)
+}
+
+// SendAPIKeyRotated tells the owner a key was rotated, with a one-click link
+// to pause the key if they didn't do it.
+func (s *EmailService) SendAPIKeyRotated(ctx context.Context, to string, d APIKeyRotatedEmail) error {
+	return s.enqueue(ctx, to,
+		fmt.Sprintf("API key \"%s\" was rotated — %s", d.KeyName, s.appName),
+		"api_key_rotated", s.apiKeyRotatedData(to, d))
+}
+
+func (s *EmailService) apiKeyRotatedData(to string, d APIKeyRotatedEmail) map[string]any {
+	return map[string]any{
+		"AppName":        s.appName,
+		"AppURL":         s.appURL,
+		"Email":          to,
+		"KeyName":        d.KeyName,
+		"NewPrefix":      d.NewPrefix,
+		"OldPrefix":      d.OldPrefix,
+		"RotatedAt":      apiKeyTime(d.RotatedAt),
+		"Via":            d.Via,
+		"OldValidUntil":  apiKeyTimePtr(d.OldValidUntil, ""),
+		"DisableURL":     d.DisableURL,
+		"NextRotationAt": apiKeyTimePtr(d.NextRotationAt, "never (automatic rotation is off)"),
+	}
+}
+
+// SendAPIKeyRotationDue warns the owner a key's rotation date is near or past.
+func (s *EmailService) SendAPIKeyRotationDue(ctx context.Context, to string, d APIKeyRotationDueEmail) error {
+	subject := fmt.Sprintf("API key \"%s\" is due for rotation — %s", d.KeyName, s.appName)
+	if d.Overdue {
+		subject = fmt.Sprintf("API key \"%s\" is overdue for rotation — %s", d.KeyName, s.appName)
+	}
+	return s.enqueue(ctx, to, subject, "api_key_rotation_due", s.apiKeyRotationDueData(to, d))
+}
+
+func (s *EmailService) apiKeyRotationDueData(to string, d APIKeyRotationDueEmail) map[string]any {
+	return map[string]any{
+		"AppName":   s.appName,
+		"AppURL":    s.appURL,
+		"Email":     to,
+		"KeyName":   d.KeyName,
+		"KeyPrefix": d.KeyPrefix,
+		"DueAt":     apiKeyTime(d.DueAt),
+		"StopsAt":   apiKeyTime(d.StopsAt),
+		"Overdue":   d.Overdue,
+		"ManageURL": d.ManageURL,
+	}
+}
+
+// SendAPIKeyRateLimited alerts the owner that a key is being throttled.
+func (s *EmailService) SendAPIKeyRateLimited(ctx context.Context, to string, d APIKeyRateLimitedEmail) error {
+	return s.enqueue(ctx, to,
+		fmt.Sprintf("API key \"%s\" hit its rate limit — %s", d.KeyName, s.appName),
+		"api_key_rate_limited", s.apiKeyRateLimitedData(to, d))
+}
+
+func (s *EmailService) apiKeyRateLimitedData(to string, d APIKeyRateLimitedEmail) map[string]any {
+	return map[string]any{
+		"AppName":     s.appName,
+		"AppURL":      s.appURL,
+		"Email":       to,
+		"KeyName":     d.KeyName,
+		"KeyPrefix":   d.KeyPrefix,
+		"LimitPerMin": d.LimitPerMin,
+		"At":          apiKeyTime(d.At),
+		"ManageURL":   d.ManageURL,
+	}
+}
+
+// SendAPIKeyWeeklyUsage sends an owner's weekly per-key usage report.
+func (s *EmailService) SendAPIKeyWeeklyUsage(ctx context.Context, to string, d APIKeyWeeklyUsageEmail) error {
+	return s.enqueue(ctx, to,
+		fmt.Sprintf("Your weekly API key usage — %s", s.appName),
+		"api_key_weekly_usage", s.apiKeyWeeklyUsageData(to, d))
+}
+
+func (s *EmailService) apiKeyWeeklyUsageData(to string, d APIKeyWeeklyUsageEmail) map[string]any {
+	rows := make([]map[string]any, 0, len(d.Keys))
+	for _, k := range d.Keys {
+		rows = append(rows, map[string]any{
+			"Name":           k.Name,
+			"Prefix":         k.Prefix,
+			"Reads":          k.Reads,
+			"Writes":         k.Writes,
+			"Deletes":        k.Deletes,
+			"Throttled":      k.Throttled,
+			"LastUsedAt":     apiKeyTimePtr(k.LastUsedAt, "never"),
+			"NextRotationAt": apiKeyTimePtr(k.NextRotationAt, "never"),
+			"Disabled":       k.Disabled,
+		})
+	}
+	return map[string]any{
+		"AppName":   s.appName,
+		"AppURL":    s.appURL,
+		"Email":     to,
+		"From":      d.From.UTC().Format("01-02-2006"),
+		"To":        d.To.UTC().Format("01-02-2006"),
+		"Keys":      rows,
+		"ManageURL": d.ManageURL,
+	}
+}
+
 // Start launches the background email worker. It polls the email_queue table
 // every 30 seconds and dispatches pending messages to Postfix via SMTP.
 // It returns when ctx is cancelled.

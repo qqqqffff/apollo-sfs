@@ -30,7 +30,7 @@ const prefColumns = `user_id, media_autoupload_folder_id, show_storage_buttons,
 		LIMIT 1
 	)) AS default_drive_id,
 	hide_benchmark_promo, onboarding_base_seen, onboarding_premium_seen,
-	created_at, updated_at`
+	api_key_grace_days, created_at, updated_at`
 
 // scanPrefs scans a row projected with prefColumns into p.
 func scanPrefs(row interface{ Scan(...any) error }, p *models.UserPreferences) error {
@@ -38,7 +38,7 @@ func scanPrefs(row interface{ Scan(...any) error }, p *models.UserPreferences) e
 	if err := row.Scan(&p.UserID, &folderID, &p.ShowStorageButtons,
 		&p.StoragePromptEnabled, &p.BackupStaleNotify, &driveID, &p.HideBenchmarkPromo,
 		&p.OnboardingBaseSeen, &p.OnboardingPremiumSeen,
-		&p.CreatedAt, &p.UpdatedAt); err != nil {
+		&p.APIKeyGraceDays, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return err
 	}
 	if folderID.Valid {
@@ -66,6 +66,7 @@ func (q *Queries) GetUserPreferences(ctx context.Context, userID string) (*model
 			UserID:               userID,
 			ShowStorageButtons:   true,
 			StoragePromptEnabled: true,
+			APIKeyGraceDays:      DefaultAPIKeyGraceDays,
 		}
 		var driveID uuid.NullUUID
 		err := q.db.QueryRowContext(ctx, `
@@ -201,6 +202,32 @@ func (q *Queries) SetOnboardingGuideSeen(ctx context.Context, userID, guide stri
 	`, userID), &p)
 	if err != nil {
 		return nil, fmt.Errorf("SetOnboardingGuideSeen: %w", err)
+	}
+	return &p, nil
+}
+
+// DefaultAPIKeyGraceDays / MaxAPIKeyGraceDays mirror the
+// user_preferences.api_key_grace_days default and CHECK (migration 066).
+const (
+	DefaultAPIKeyGraceDays = 14
+	MaxAPIKeyGraceDays     = 30
+)
+
+// SetAPIKeyGraceDays upserts how long a rotated-out (or rotation-overdue) SFS
+// API key secret keeps working, 0–30 days. Callers validate the range; the
+// column CHECK backs it up.
+func (q *Queries) SetAPIKeyGraceDays(ctx context.Context, userID string, days int) (*models.UserPreferences, error) {
+	var p models.UserPreferences
+	err := scanPrefs(q.db.QueryRowContext(ctx, `
+		INSERT INTO user_preferences (user_id, api_key_grace_days, created_at, updated_at)
+		VALUES ($1, $2, NOW(), NOW())
+		ON CONFLICT (user_id) DO UPDATE
+			SET api_key_grace_days = EXCLUDED.api_key_grace_days,
+			    updated_at = NOW()
+		RETURNING `+prefColumns+`
+	`, userID, days), &p)
+	if err != nil {
+		return nil, fmt.Errorf("SetAPIKeyGraceDays: %w", err)
 	}
 	return &p, nil
 }

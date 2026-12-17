@@ -243,6 +243,9 @@ func (s *stubQuerier) GetLastEmailBackupSync(_ context.Context, _ string) (*time
 func (s *stubQuerier) SetBackupStaleNotify(_ context.Context, _ string, enabled bool) (*models.UserPreferences, error) {
 	return &models.UserPreferences{BackupStaleNotify: enabled, ShowStorageButtons: true, StoragePromptEnabled: true}, nil
 }
+func (s *stubQuerier) SetAPIKeyGraceDays(_ context.Context, _ string, days int) (*models.UserPreferences, error) {
+	return &models.UserPreferences{APIKeyGraceDays: days, ShowStorageButtons: true, StoragePromptEnabled: true}, nil
+}
 func (s *stubQuerier) SetOnboardingGuideSeen(_ context.Context, _, guide string) (*models.UserPreferences, error) {
 	p := &models.UserPreferences{ShowStorageButtons: true, StoragePromptEnabled: true}
 	switch guide {

@@ -81,14 +81,30 @@ To add a migration:
 
 ## Row-Level Security
 
-RLS is enabled on `files`, `folders`, `api_keys`, `api_key_scopes`, `math_game_scores`, `recognition_detections`, `recognition_groups`, and `recognition_group_members` (`recognition_jobs` deliberately has none — the background worker is its only consumer, mirroring `email_queue`). Before executing any query against those tables, the API calls:
+RLS is enabled on `files`, `folders`, `api_keys`, `api_key_scopes`, `api_key_retired_secrets`, `api_key_usage`, `math_game_scores`, `recognition_detections`, `recognition_groups`, and `recognition_group_members` (`recognition_jobs` deliberately has none — the background worker is its only consumer, mirroring `email_queue`). Before executing any query against those tables, the API calls:
 
 ```go
 db.Queries.ForUser(userID)
 // which executes: SET LOCAL app.current_user_id = '<uuid>'
 ```
 
-RLS policies reject rows where `user_id` does not match `current_setting('app.current_user_id')`. This is a hard data isolation guarantee at the database layer, independent of application logic.
+RLS policies reject rows where `user_id` does not match `current_setting('app.current_user_id')`. The API-key tables (`api_keys`, `api_key_scopes`, `api_key_retired_secrets`, `api_key_usage`) are keyed by **username**, not the Keycloak id, so they match `app.current_username` instead — open those transactions with `db.Queries.ForOwner(ctx, userID, username)`.
+
+### Database roles (migration 067)
+
+| Role | Login | Attributes | Used for |
+|------|-------|-----------|----------|
+| `${POSTGRES_APP_USER}` | yes | **superuser**, owns every table | bootstrap only: `apply-migrations.sh`, backups, future migrations. Never given to a service. |
+| `apollo_api` | yes (`POSTGRES_API_PASSWORD`) | non-superuser, `BYPASSRLS`, data privileges only (no DDL, no TRUNCATE, no `COPY … PROGRAM`) | the `api` and `node-metrics-ingest` services |
+| `apollo_api_rls` | no | `NOBYPASSRLS`, owns nothing | `ForUser`/`ForOwner` run `SET LOCAL ROLE apollo_api_rls`, so **inside those transactions the policies are enforced** |
+
+Consequences:
+- Queries on the bare pool (`db.Queries` without `ForUser`) still see every row — workers, admin pages, cross-user aggregates (drive usage, reconciliation, API key verification) depend on that. Code on the bare pool must still filter by owner itself.
+- Inside `ForUser(userID)` a query can only read/write that user's rows; reading another user's row returns nothing and writing one fails the policy's `WITH CHECK`. Don't open `ForUser` with one user and touch another's rows — use the bare pool for genuinely cross-user work.
+- `apollo_api_rls` gets `SELECT/INSERT/UPDATE/DELETE` on new tables automatically (`ALTER DEFAULT PRIVILEGES`), as long as migrations keep running as `${POSTGRES_APP_USER}`. A table that needs RLS still needs its own `ENABLE ROW LEVEL SECURITY` + policy.
+- `apply-migrations.sh` re-applies the `apollo_api` password from `.env` on every run; that is also how to rotate it (change `.env`, run it, redeploy `api` + `node-agent`).
+- At startup the API logs which role it runs as, and refuses to boot if it's a superuser or can't switch to `apollo_api_rls` (`db.Queries.SetupRoles`). With `POSTGRES_API_PASSWORD` unset it falls back to the superuser login with a loud warning (deprecated compose setups only).
+- `api/db/rls_integration_test.go` pins all of this down against a real Postgres.
 
 ## Encryption Model
 

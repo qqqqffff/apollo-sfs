@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/google/uuid"
 	"log"
 	"net/http"
 	"net/url"
@@ -259,6 +260,7 @@ func (m *AuthMiddleware) RequireAuth() gin.HandlerFunc {
 			m.tokenCache.set(refreshToken, accessToken, time.Unix(claims.Exp, 0))
 		}
 
+		subUUID, _ := uuid.Parse(claims.Sub)
 		c.Set("userID", claims.Sub)
 		c.Set("username", claims.PreferredUsername)
 		c.Set("exp", claims.Exp)
@@ -282,7 +284,7 @@ func (m *AuthMiddleware) RequireAuth() gin.HandlerFunc {
 		if isAdmin {
 			isPremium = true
 		}
-		if err := m.queries.UpdateLastSeenAt(c.Request.Context(), claims.PreferredUsername, isAdmin, isPremium); err != nil {
+		if err := m.queries.UpdateLastSeenAt(c.Request.Context(), claims.PreferredUsername, subUUID, isAdmin, isPremium); err != nil {
 			log.Printf("RequireAuth: update last_seen_at for %q: %v", claims.PreferredUsername, err)
 		}
 

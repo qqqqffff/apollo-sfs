@@ -203,7 +203,11 @@ runs and can always be repeated.
 
 ## Row-Level Security
 
-All `files` and `folders` queries are executed after calling `db.Queries.ForUser(userID)`, which sets the `app.current_user_id` session variable. PostgreSQL RLS policies on those tables reject any row not owned by the current user, preventing cross-user data leakage even if there is a bug in the application query.
+The API logs in as `apollo_api` — a **non-superuser** with `BYPASSRLS` (migration 067, password `POSTGRES_API_PASSWORD`, DSN built by `db.AppDSN`). `db.Queries.ForUser(userID)` opens a transaction that sets `app.current_user_id` **and** `SET LOCAL ROLE apollo_api_rls` (no `BYPASSRLS`), so inside it the RLS policies on `files`, `folders`, `recognition_*`, etc. really reject other users' rows. The API-key tables are keyed by username: use `ForOwner(ctx, userID, username)` (sets `app.current_username` too).
+
+`users.keycloak_id` (migration 068, refreshed from the token's `sub` on every authenticated request) records the Keycloak id that `files.user_id`/RLS use. Requests authenticated only by an API key (SFS, WebDAV) know just the username, which differs from the id once an account is renamed — resolve it with `db.Queries.ResolveUserID(ctx, username)` (SFS handlers: `h.ownerID`), never `uuid.Parse(username)`. A renamed user who hasn't signed in since 068 gets a 409 asking them to do so once.
+
+Queries on the bare pool still see every row (workers, admin pages, cross-user aggregates need that) — filter by owner in SQL there. Never open `ForUser` for one user and then touch another user's rows. `cmd/main.go` calls `queries.SetupRoles` at startup: it logs the login role and exits if that role is a superuser or can't switch to `apollo_api_rls`. Full role table: `db/CLAUDE.md` → Database roles.
 
 ## Video Transcoding
 
@@ -263,6 +267,29 @@ aborting abandoned incomplete multipart uploads. Every action is recorded in
 `reconciliation_runs`/`reconciliation_findings` (`GET /admin/system/reconciliation`
 shows the latest run). See `docs/storage_reconciliation.md` for the full design,
 including why variant/crop objects are diffed fleet-wide rather than per-drive.
+
+## SFS API Keys
+
+`services.APIKeyService` (`routes/services/api_key.go`, `api_key_lifecycle.go`)
+issues, verifies, rotates, pauses, and meters SFS API keys (migration 066).
+Rotation swaps a new prefix+secret onto the same key row and moves the old
+one into `api_key_retired_secrets` for the owner's grace window
+(`user_preferences.api_key_grace_days`, 0–30, default 14); `Verify` looks a
+prefix up in both. A key past `next_rotation_at` keeps working for the same
+grace window, then gets 401 until rotated. Any secret on borrowed time gets an
+`X-API-Key-Warning: API Key used expires in hh:mm:ss.` header
+(`middleware.RequireAPIKey`). A key paused from the website
+(`disabled_via = 'web'`) can only be resumed there, never via
+`POST /sfs/api-key/enable`. Per-minute usage is buffered in memory and flushed
+to `api_key_usage` every 15s; `NotificationLoop` (started in `cmd/main.go`)
+sends rotation-due and weekly-usage emails and prunes old rows. Key
+self-management routes (`/sfs/api-key/rotate|enable|disable|info`) live in
+`routes/sfs/key_management.go`; the website's are under `/me/api-keys`.
+
+Key operations run in `ForOwner` transactions (RLS-enforced) **and** check
+ownership in code (`services.ownedKey`, `db.ListAPIKeys(username)`), because
+the bare pool — used by `Verify`, usage flushing and the notification loop —
+bypasses RLS.
 
 ## Real-Time Metrics
 

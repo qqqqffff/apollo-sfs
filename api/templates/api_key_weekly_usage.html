@@ -1,0 +1,70 @@
+{{/*
+  Template name : "api_key_weekly_usage"
+  Trigger       : Weekly, for an owner with at least one SFS API key that has
+                  "weekly usage email" on. One email covers all such keys.
+  Data fields   :
+    AppName, AppURL, Email string
+    From, To  string — mm-dd-yyyy
+    Keys      []{Name, Prefix string; Reads, Writes, Deletes, Throttled, Total int;
+                 LastUsedAt, NextRotationAt string; Disabled bool}
+    ManageURL string
+*/}}
+{{define "api_key_weekly_usage"}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <title>Weekly API key usage — {{.AppName}}</title>
+</head>
+<body>
+  <div class="email-wrapper">
+    <div class="email-card">
+
+      {{template "header" .}}
+
+      <div class="email-body">
+        <h1>Your weekly API key usage</h1>
+        <p>Requests made with your API keys from <strong>{{.From}}</strong> to <strong>{{.To}}</strong>.</p>
+
+        <table class="data-table" role="presentation">
+          <tr>
+            <th>Key</th>
+            <th>Reads</th>
+            <th>Writes</th>
+            <th>Deletes</th>
+            <th>Throttled</th>
+          </tr>
+          {{range .Keys}}
+          <tr>
+            <td>
+              <strong>{{.Name}}</strong>{{if .Disabled}} (disabled){{end}}<br />
+              <code>sfs_{{.Prefix}}_…</code><br />
+              <span style="color:#6b7280">Last used {{.LastUsedAt}} · next rotation {{.NextRotationAt}}</span>
+            </td>
+            <td class="num">{{.Reads}}</td>
+            <td class="num">{{.Writes}}</td>
+            <td class="num">{{.Deletes}}</td>
+            <td class="num">{{.Throttled}}</td>
+          </tr>
+          {{end}}
+        </table>
+
+        <div class="btn-wrapper">
+          <a href="{{.ManageURL}}" class="btn-primary">View API key metrics</a>
+        </div>
+
+        <p>
+          You're receiving this because weekly usage emails are turned on for these
+          keys. Turn them off by editing the key on the API keys page.
+        </p>
+      </div>
+
+      {{template "footer" .}}
+
+    </div>
+  </div>
+</body>
+</html>
+{{end}}

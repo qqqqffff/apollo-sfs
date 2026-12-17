@@ -1,0 +1,75 @@
+{{/*
+  Template name : "api_key_rotated"
+  Trigger       : An SFS API key with "email me when rotated" on is rotated,
+                  from the website or POST /api/v1/sfs/api-key/rotate.
+  Data fields   :
+    AppName, AppURL, Email string
+    KeyName        string
+    NewPrefix      string — prefix of the new secret
+    OldPrefix      string — prefix of the rotated-out secret
+    RotatedAt      string — mm-dd-yyyy hh:mm UTC
+    Via            string — "the website" | "the API"
+    OldValidUntil  string — when the old secret stops working; "" = already stopped
+    DisableURL     string — API keys page that pauses this key in one click
+    NextRotationAt string
+*/}}
+{{define "api_key_rotated"}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <title>API key rotated — {{.AppName}}</title>
+</head>
+<body>
+  <div class="email-wrapper">
+    <div class="email-card">
+
+      {{template "header" .}}
+
+      <div class="email-body">
+        <h1>Your API key was rotated</h1>
+        <p>
+          The API key <strong>{{.KeyName}}</strong> was rotated through
+          {{.Via}} on <strong>{{.RotatedAt}}</strong>. Its new secret starts
+          with <code>sfs_{{.NewPrefix}}_</code>.
+        </p>
+
+        {{if .OldValidUntil}}
+        <div class="alert alert-info">
+          The previous secret (<code>sfs_{{.OldPrefix}}_…</code>) keeps working
+          until <strong>{{.OldValidUntil}}</strong> so you have time to update
+          anything that uses it. Requests made with it carry an
+          <code>X-API-Key-Warning</code> header until then.
+        </div>
+        {{else}}
+        <div class="alert alert-info">
+          The previous secret (<code>sfs_{{.OldPrefix}}_…</code>) stopped working
+          immediately.
+        </div>
+        {{end}}
+
+        <p>Next scheduled rotation: <strong>{{.NextRotationAt}}</strong>.</p>
+
+        <hr class="email-divider" />
+
+        <div class="alert alert-danger">
+          <strong>Didn't do this?</strong> Someone with this key's secret may have
+          rotated it. Disable the key now — it stops every request made with any
+          of its secrets, and only you can turn it back on from the website.
+        </div>
+        <div class="btn-wrapper">
+          <a href="{{.DisableURL}}" class="btn-danger">Disable this API key</a>
+        </div>
+        <p>If the button does not work, copy and paste this link into your browser:</p>
+        <div class="token-block">{{.DisableURL}}</div>
+      </div>
+
+      {{template "footer" .}}
+
+    </div>
+  </div>
+</body>
+</html>
+{{end}}

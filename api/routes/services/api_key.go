@@ -51,11 +51,13 @@ const (
 	DefaultRateLimitPerMin = 300
 )
 
-// MaxAPIKeyTTL bounds how far out an explicit expiry may be set (10 years).
-// A zero TTL / nil expiry ("no expiry") is unaffected — this only bounds a
-// finite one. Mirrors the routes/api_keys.go request binding (max=3650) so
-// the limit also holds for any caller that reaches Issue/Update directly.
-const MaxAPIKeyTTL = 3650 * 24 * time.Hour
+// MaxRotationIntervalDays bounds "rotates in N days" (1 year). 0 = never.
+// Mirrors the api_keys.rotation_interval_days CHECK (migration 066) and the
+// routes' request bindings.
+const MaxRotationIntervalDays = 365
+
+// MaxAPIKeyGraceDays is the longest a rotated-out secret may keep working.
+const MaxAPIKeyGraceDays = db.MaxAPIKeyGraceDays
 
 // Sentinel errors. Callers should treat them as 401s unless noted.
 var (
@@ -64,7 +66,25 @@ var (
 	ErrAPIKeyRevoked       = errors.New("api key: revoked")
 	ErrAPIKeyExpired       = errors.New("api key: expired")
 	ErrAPIKeyOwnerNotFound = errors.New("api key: owner not found")
+	// ErrAPIKeyRotationOverdue: the current secret is past its rotation date
+	// and the grace window after it. Rotate the key from the website.
+	ErrAPIKeyRotationOverdue = errors.New("api key: rotation overdue")
+
+	// The rest are not authentication failures; callers map them to 4xx.
+	ErrAPIKeyDisabled      = errors.New("api key is disabled")
+	ErrAPIKeyWebDisabled   = errors.New("this api key was disabled from the website and can only be re-enabled there")
+	ErrAPIKeyRetiredSecret = errors.New("this api key secret has been rotated out; use the current secret")
+	ErrAPIKeyDriveAccess   = errors.New("api key: storage node/speed is not one of your drives")
 )
+
+// APIKeyValidationError marks owner input the service rejected (400).
+type APIKeyValidationError struct{ msg string }
+
+func (e *APIKeyValidationError) Error() string { return e.msg }
+
+func invalidf(format string, args ...any) error {
+	return &APIKeyValidationError{msg: fmt.Sprintf(format, args...)}
+}
 
 // APIKeyService issues, verifies, lists, and revokes SFS API keys.
 // All persistence runs through db.Queries; argon2id parameters are package
@@ -81,6 +101,16 @@ type APIKeyService struct {
 
 	limiterMu sync.Mutex
 	limiters  map[uuid.UUID]*keyLimiter
+
+	// usage: per-minute invocation counts not yet flushed to api_key_usage.
+	usageMu sync.Mutex
+	usage   map[usageBucketKey]*usageCounts
+	// alertChecked throttles the rate-limit-alert DB claim to once a minute
+	// per key, so a client hammering a 429 doesn't turn into a write storm.
+	alertChecked map[uuid.UUID]time.Time
+
+	notifier APIKeyNotifier
+	appURL   string
 }
 
 // keyLimiter pairs a token-bucket limiter with the rate it was built at (so
@@ -108,8 +138,15 @@ func NewAPIKeyService(q *db.Queries, pepper []byte) *APIKeyService {
 	if len(pepper) < 32 {
 		panic("api key service: SFS_API_KEY_PEPPER must be at least 32 bytes")
 	}
-	s := &APIKeyService{queries: q, pepper: pepper, limiters: make(map[uuid.UUID]*keyLimiter)}
+	s := &APIKeyService{
+		queries:      q,
+		pepper:       pepper,
+		limiters:     make(map[uuid.UUID]*keyLimiter),
+		usage:        make(map[usageBucketKey]*usageCounts),
+		alertChecked: make(map[uuid.UUID]time.Time),
+	}
 	go s.sweepLimiters()
+	go s.flushUsageLoop()
 	return s
 }
 
@@ -183,13 +220,84 @@ type IssuedKey struct {
 	Key    *models.APIKey
 }
 
+// KeySettings is the owner-editable configuration shared by Issue and Update.
+type KeySettings struct {
+	Name             string
+	Scopes           []models.APIKeyScope
+	RateLimitPerMin  int // 0 → DefaultRateLimitPerMin
+	RotationDays     int // 0 → never rotates; max MaxRotationIntervalDays
+	NotifyOnRotation bool
+	WeeklyUsageEmail bool
+	RateLimitAlert   bool
+}
+
 // IssueInput is the user-facing parameter set for Issue.
 type IssueInput struct {
-	Username        string
-	Name            string
-	Scopes          []models.APIKeyScope
-	TTL             time.Duration // 0 → no expiry
-	RateLimitPerMin int           // 0 → DefaultRateLimitPerMin
+	Username string
+	UserID   string // Keycloak sub — used with Username to load drive allocations
+	KeySettings
+}
+
+// validateSettings normalises and checks s in place. ownerDrives is the set
+// of drive ids the owner holds an allocation on; every pinned scope drive
+// must be one of them.
+func validateSettings(in *KeySettings, ownerDrives map[uuid.UUID]bool) error {
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" {
+		return invalidf("api key: name is required")
+	}
+	if len(in.Scopes) == 0 {
+		return invalidf("api key: at least one scope is required")
+	}
+	for _, sc := range in.Scopes {
+		if _, ok := validOperations[sc.Operation]; !ok {
+			return invalidf("api key: invalid operation %q", sc.Operation)
+		}
+		if sc.DriveID != nil && !ownerDrives[*sc.DriveID] {
+			return ErrAPIKeyDriveAccess
+		}
+	}
+	rl, err := normalizeRateLimit(in.RateLimitPerMin)
+	if err != nil {
+		return invalidf("%s", err.Error())
+	}
+	in.RateLimitPerMin = rl
+	if in.RotationDays < 0 || in.RotationDays > MaxRotationIntervalDays {
+		return invalidf("api key: rotation_days must be between 0 and %d", MaxRotationIntervalDays)
+	}
+	return nil
+}
+
+// ownerDriveSet returns the drive ids username holds an allocation on. Only
+// loaded when a scope actually pins a drive.
+func (s *APIKeyService) ownerDriveSet(ctx context.Context, username, userID string, scopes []models.APIKeyScope) (map[uuid.UUID]bool, error) {
+	pinned := false
+	for _, sc := range scopes {
+		if sc.DriveID != nil {
+			pinned = true
+			break
+		}
+	}
+	if !pinned {
+		return nil, nil
+	}
+	drives, err := s.queries.GetUserDrives(ctx, username, userID)
+	if err != nil {
+		return nil, fmt.Errorf("api key: load drives: %w", err)
+	}
+	set := make(map[uuid.UUID]bool, len(drives))
+	for _, d := range drives {
+		set[d.DriveID] = true
+	}
+	return set, nil
+}
+
+func rotationDate(days int, from time.Time) *time.Time {
+	if days <= 0 {
+		return nil
+	}
+	t := from.Add(time.Duration(days) * 24 * time.Hour).UTC()
+	return &t
 }
 
 // Issue generates a new API key, persists it (plus its scopes) inside a
@@ -200,20 +308,12 @@ type IssueInput struct {
 // (secret || pepper). The split lets Verify hit a UNIQUE index instead of
 // scanning every key.
 func (s *APIKeyService) Issue(ctx context.Context, userID uuid.UUID, in IssueInput) (*IssuedKey, error) {
-	if len(in.Scopes) == 0 {
-		return nil, errors.New("api key: at least one scope is required")
-	}
-	for _, sc := range in.Scopes {
-		if _, ok := validOperations[sc.Operation]; !ok {
-			return nil, fmt.Errorf("api key: invalid operation %q", sc.Operation)
-		}
-	}
-	rateLimit, err := normalizeRateLimit(in.RateLimitPerMin)
+	drives, err := s.ownerDriveSet(ctx, in.Username, in.UserID, in.Scopes)
 	if err != nil {
 		return nil, err
 	}
-	if in.TTL > MaxAPIKeyTTL {
-		return nil, fmt.Errorf("api key: ttl_days must be at most %d", int(MaxAPIKeyTTL/(24*time.Hour)))
+	if err := validateSettings(&in.KeySettings, drives); err != nil {
+		return nil, err
 	}
 	prefix, secret, err := generateKeyHalves()
 	if err != nil {
@@ -221,25 +321,24 @@ func (s *APIKeyService) Issue(ctx context.Context, userID uuid.UUID, in IssueInp
 	}
 	hash := s.hash(secret)
 
-	q, tx, err := s.queries.ForUser(ctx, userID)
+	q, tx, err := s.queries.ForOwner(ctx, userID, in.Username)
 	if err != nil {
 		return nil, fmt.Errorf("api key: tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var expires *time.Time
-	if in.TTL > 0 {
-		t := time.Now().Add(in.TTL).UTC()
-		expires = &t
-	}
 	stored, err := q.CreateAPIKey(ctx, db.CreateAPIKeyInput{
-		Username:        in.Username,
-		Name:            in.Name,
-		KeyPrefix:       prefix,
-		KeyHash:         hash,
-		Scopes:          in.Scopes,
-		ExpiresAt:       expires,
-		RateLimitPerMin: rateLimit,
+		Username:             in.Username,
+		Name:                 in.Name,
+		KeyPrefix:            prefix,
+		KeyHash:              hash,
+		Scopes:               in.Scopes,
+		RateLimitPerMin:      in.RateLimitPerMin,
+		RotationIntervalDays: in.RotationDays,
+		NextRotationAt:       rotationDate(in.RotationDays, time.Now()),
+		NotifyOnRotation:     in.NotifyOnRotation,
+		WeeklyUsageEmail:     in.WeeklyUsageEmail,
+		RateLimitAlert:       in.RateLimitAlert,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("api key: persist: %w", err)
@@ -258,12 +357,26 @@ type VerifyResult struct {
 	Key    *models.APIKey
 	Scopes []models.APIKeyScope
 	User   *models.User
+	// Retired is true when the token is a rotated-out secret still inside its
+	// grace window. Such a token may use the SFS API but not manage the key.
+	Retired bool
+	// ValidUntil is set when the presented secret is on borrowed time — a
+	// retired secret, or a current one past its rotation date — and is the
+	// moment it stops working. The middleware turns it into X-API-Key-Warning.
+	ValidUntil *time.Time
+	// Disabled: the key is paused. Only the enable/info routes accept it.
+	Disabled bool
+	// GraceDays is the owner's rotation grace preference.
+	GraceDays int
 }
 
-// Verify parses raw, locates the key by its prefix, performs a constant-time
-// hash check on the secret half, and asserts the key is still active and
-// owned by an existing premium-eligible user. Touches last_used_at
-// fire-and-forget on success.
+// Verify parses raw, locates the key by its prefix (current or retired
+// secret), performs a constant-time hash check on the secret half, and
+// asserts the key is still usable and owned by an existing user. Touches
+// last_used_at fire-and-forget on success.
+//
+// A paused key verifies (Disabled is set) so the enable route can accept it;
+// the middleware rejects it everywhere else.
 //
 // Caller responsibility: enforcing the "user is premium or admin" check
 // after Verify. The user record returned carries IsAdmin and IsPremium so
@@ -273,23 +386,30 @@ func (s *APIKeyService) Verify(ctx context.Context, raw string) (*VerifyResult, 
 	if err != nil {
 		return nil, err
 	}
-	key, err := s.queries.GetAPIKeyByPrefix(ctx, prefix)
+	match, err := s.queries.LookupAPIKeySecret(ctx, prefix)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrAPIKeyNotFound
 		}
 		return nil, fmt.Errorf("api key: lookup: %w", err)
 	}
+	key := match.Key
 	if key.RevokedAt != nil {
 		return nil, ErrAPIKeyRevoked
 	}
-	if key.ExpiresAt != nil && key.ExpiresAt.Before(time.Now()) {
+	now := time.Now()
+	if key.ExpiresAt != nil && key.ExpiresAt.Before(now) {
 		return nil, ErrAPIKeyExpired
 	}
 
 	expected := s.hash(secret)
-	if subtle.ConstantTimeCompare([]byte(expected), []byte(key.KeyHash)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(expected), []byte(match.Hash)) != 1 {
 		return nil, ErrAPIKeyNotFound
+	}
+
+	validUntil, err := secretValidUntil(match, now)
+	if err != nil {
+		return nil, err
 	}
 
 	user, err := s.queries.GetUserByUsername(ctx, key.Username)
@@ -304,6 +424,7 @@ func (s *APIKeyService) Verify(ctx context.Context, raw string) (*VerifyResult, 
 	if err != nil {
 		return nil, fmt.Errorf("api key: load scopes: %w", err)
 	}
+	key.Scopes = scopes
 
 	// Fire-and-forget touch. Failure is logged but does not block the request.
 	go func(id uuid.UUID) {
@@ -314,84 +435,203 @@ func (s *APIKeyService) Verify(ctx context.Context, raw string) (*VerifyResult, 
 		}
 	}(key.ID)
 
-	return &VerifyResult{Key: key, Scopes: scopes, User: user}, nil
+	return &VerifyResult{
+		Key:        key,
+		Scopes:     scopes,
+		User:       user,
+		Retired:    match.Retired,
+		ValidUntil: validUntil,
+		Disabled:   key.DisabledAt != nil,
+		GraceDays:  match.GraceDays,
+	}, nil
+}
+
+// secretValidUntil decides whether the matched secret still works at now and,
+// if it is on borrowed time, until when. nil means "no end in sight".
+//   - retired secret: until its own grace expiry.
+//   - current secret past next_rotation_at: until rotation date + grace days.
+func secretValidUntil(m *db.APIKeySecretMatch, now time.Time) (*time.Time, error) {
+	if m.Retired {
+		if m.RetiredExpiresAt == nil || !m.RetiredExpiresAt.After(now) {
+			return nil, ErrAPIKeyExpired
+		}
+		return m.RetiredExpiresAt, nil
+	}
+	due := m.Key.NextRotationAt
+	if due == nil || now.Before(*due) {
+		return nil, nil
+	}
+	until := due.Add(time.Duration(m.GraceDays) * 24 * time.Hour)
+	if !until.After(now) {
+		return nil, ErrAPIKeyRotationOverdue
+	}
+	return &until, nil
+}
+
+// FormatKeyWarning renders the X-API-Key-Warning value for a secret that
+// stops working at until: "API Key used expires in hh:mm:ss." Hours are not
+// wrapped at 24, so a 14-day grace window reads "336:00:00".
+func FormatKeyWarning(until, now time.Time) string {
+	d := until.Sub(now)
+	if d < 0 {
+		d = 0
+	}
+	secs := int64(d / time.Second)
+	return fmt.Sprintf("API Key used expires in %02d:%02d:%02d.", secs/3600, (secs/60)%60, secs%60)
 }
 
 // List returns the calling user's keys with scopes populated.
-func (s *APIKeyService) List(ctx context.Context, userID uuid.UUID) ([]models.APIKey, error) {
-	q, tx, err := s.queries.ForUser(ctx, userID)
+func (s *APIKeyService) List(ctx context.Context, userID uuid.UUID, username string) ([]models.APIKey, error) {
+	q, tx, err := s.queries.ForOwner(ctx, userID, username)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	return q.ListAPIKeys(ctx)
+	return q.ListAPIKeys(ctx, username)
 }
 
-// UpdateInput is the user-facing parameter set for Update. It mirrors
-// IssueInput but targets an existing key — every field is replaced
-// wholesale, matching the edit panel's "full form" UX (there is no partial
-// PATCH semantics here).
-type UpdateInput struct {
-	Name            string
-	Scopes          []models.APIKeyScope
-	ExpiresAt       *time.Time // nil → no expiry
-	RateLimitPerMin int        // 0 → DefaultRateLimitPerMin
-}
-
-// Update rewrites an existing key's name, scopes, expiry, and rate limit.
-// RLS in ForUser ensures only the owner's key can be edited. Editing never
-// touches key_prefix/key_hash — the raw secret shown at issuance keeps
-// working against the new rules immediately.
-func (s *APIKeyService) Update(ctx context.Context, userID, keyID uuid.UUID, in UpdateInput) (*models.APIKey, error) {
-	if len(in.Scopes) == 0 {
-		return nil, errors.New("api key: at least one scope is required")
-	}
-	for _, sc := range in.Scopes {
-		if _, ok := validOperations[sc.Operation]; !ok {
-			return nil, fmt.Errorf("api key: invalid operation %q", sc.Operation)
+// ownedKey loads keyID and checks it belongs to username. RLS (ForUser) is
+// not relied on for this: the API connects to Postgres as the database
+// owner, which bypasses row-level security, so every by-id key operation
+// checks ownership itself. A foreign key reads as not found.
+func ownedKey(ctx context.Context, q *db.Queries, keyID uuid.UUID, username string) (*models.APIKey, error) {
+	k, err := q.GetAPIKeyByID(ctx, keyID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrAPIKeyNotFound
 		}
+		return nil, fmt.Errorf("api key: load: %w", err)
 	}
-	rateLimit, err := normalizeRateLimit(in.RateLimitPerMin)
+	if !strings.EqualFold(k.Username, username) {
+		return nil, ErrAPIKeyNotFound
+	}
+	return k, nil
+}
+
+// UpdateInput is the parameter set for Update: the full settings (every field
+// is replaced wholesale, matching the edit panel's "full form" UX).
+//
+// RotationDays only moves the rotation date when it changes: an edit that
+// leaves it alone keeps the current schedule, and a new value counts from
+// today ("rotates in N days from today").
+type UpdateInput struct {
+	Username string
+	UserID   string
+	KeySettings
+}
+
+// Update rewrites an existing key's settings. RLS in ForUser ensures only the
+// owner's key can be edited. Editing never touches key_prefix/key_hash — the
+// current secret keeps working against the new rules immediately.
+func (s *APIKeyService) Update(ctx context.Context, userID, keyID uuid.UUID, in UpdateInput) (*models.APIKey, error) {
+	drives, err := s.ownerDriveSet(ctx, in.Username, in.UserID, in.Scopes)
 	if err != nil {
 		return nil, err
 	}
-	if in.ExpiresAt != nil && in.ExpiresAt.After(time.Now().Add(MaxAPIKeyTTL)) {
-		return nil, fmt.Errorf("api key: ttl_days must be at most %d", int(MaxAPIKeyTTL/(24*time.Hour)))
+	if err := validateSettings(&in.KeySettings, drives); err != nil {
+		return nil, err
 	}
-	q, tx, err := s.queries.ForUser(ctx, userID)
+	q, tx, err := s.queries.ForOwner(ctx, userID, in.Username)
 	if err != nil {
 		return nil, fmt.Errorf("api key: tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	updated, err := q.UpdateAPIKey(ctx, db.UpdateAPIKeyInput{
-		ID:              keyID,
-		Name:            in.Name,
-		Scopes:          in.Scopes,
-		ExpiresAt:       in.ExpiresAt,
-		RateLimitPerMin: rateLimit,
-	})
+	current, err := ownedKey(ctx, q, keyID, in.Username)
 	if err != nil {
-		return nil, fmt.Errorf("api key: update: %w", err)
+		return nil, err
+	}
+	updated, err := s.applyUpdate(ctx, q, current, in.KeySettings)
+	if err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("api key: commit: %w", err)
 	}
-	// The rate limit may have changed; drop the cached limiter so the next
-	// request rebuilds it at the new rate instead of finishing out the old
-	// bucket's window.
 	s.resetLimiter(keyID)
 	return updated, nil
 }
 
-// Revoke marks the given key revoked. RLS in ForUser ensures only the
-// owner's keys can be revoked; foreign IDs return ErrAPIKeyNotFound-shaped
-// silence (no rows updated).
-func (s *APIKeyService) Revoke(ctx context.Context, userID, keyID uuid.UUID) error {
-	q, tx, err := s.queries.ForUser(ctx, userID)
+// UpdateSelf applies settings to a key that authenticated itself (the
+// /sfs/api-key/info POST). The caller has already merged the partial request
+// over the current settings; this validates and persists them.
+func (s *APIKeyService) UpdateSelf(ctx context.Context, key *models.APIKey, userID string, in KeySettings) (*models.APIKey, error) {
+	drives, err := s.ownerDriveSet(ctx, key.Username, userID, in.Scopes)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSettings(&in, drives); err != nil {
+		return nil, err
+	}
+	// One transaction (the key row and its scopes change together), scoped by
+	// RLS to the key's owner.
+	q, tx, err := s.queries.ForOwner(ctx, uuid.Nil, key.Username)
+	if err != nil {
+		return nil, fmt.Errorf("api key: tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	updated, err := s.applyUpdate(ctx, q, key, in)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("api key: commit: %w", err)
+	}
+	s.resetLimiter(key.ID)
+	return updated, nil
+}
+
+func (s *APIKeyService) applyUpdate(ctx context.Context, q *db.Queries, current *models.APIKey, in KeySettings) (*models.APIKey, error) {
+	if current.RevokedAt != nil {
+		return nil, ErrAPIKeyRevoked
+	}
+	next := current.NextRotationAt
+	if in.RotationDays != current.RotationIntervalDays {
+		next = rotationDate(in.RotationDays, time.Now())
+	}
+	updated, err := q.UpdateAPIKey(ctx, db.UpdateAPIKeyInput{
+		ID:                   current.ID,
+		Name:                 in.Name,
+		Scopes:               in.Scopes,
+		RateLimitPerMin:      in.RateLimitPerMin,
+		RotationIntervalDays: in.RotationDays,
+		NextRotationAt:       next,
+		NotifyOnRotation:     in.NotifyOnRotation,
+		WeeklyUsageEmail:     in.WeeklyUsageEmail,
+		RateLimitAlert:       in.RateLimitAlert,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("api key: update: %w", err)
+	}
+	return updated, nil
+}
+
+// SettingsOf returns key's current settings, the starting point for a
+// partial update.
+func SettingsOf(key *models.APIKey) KeySettings {
+	scopes := make([]models.APIKeyScope, len(key.Scopes))
+	copy(scopes, key.Scopes)
+	return KeySettings{
+		Name:             key.Name,
+		Scopes:           scopes,
+		RateLimitPerMin:  key.RateLimitPerMin,
+		RotationDays:     key.RotationIntervalDays,
+		NotifyOnRotation: key.NotifyOnRotation,
+		WeeklyUsageEmail: key.WeeklyUsageEmail,
+		RateLimitAlert:   key.RateLimitAlert,
+	}
+}
+
+// Revoke marks the given key revoked. Only the owner's keys can be revoked;
+// a foreign or unknown id returns ErrAPIKeyNotFound.
+func (s *APIKeyService) Revoke(ctx context.Context, userID, keyID uuid.UUID, username string) error {
+	q, tx, err := s.queries.ForOwner(ctx, userID, username)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if _, err := ownedKey(ctx, q, keyID, username); err != nil {
+		return err
+	}
 	if err := q.RevokeAPIKey(ctx, keyID); err != nil {
 		return err
 	}
@@ -437,6 +677,26 @@ func (s *APIKeyService) MatchingOperations(scopes []models.APIKeyScope, objectKe
 		}
 	}
 	return out
+}
+
+// ScopeDriveFor returns the drive pinned by the most specific scope granting
+// op on objectKey, or nil when the covering scope pins none.
+func ScopeDriveFor(scopes []models.APIKeyScope, op, objectKey string) *uuid.UUID {
+	normKey := normalizeKey(objectKey)
+	var best *models.APIKeyScope
+	for i := range scopes {
+		sc := &scopes[i]
+		if !operationMatches(sc.Operation, op) || !pathCovers(sc.PathPrefix, normKey) {
+			continue
+		}
+		if best == nil || len(normalizeKey(sc.PathPrefix)) > len(normalizeKey(best.PathPrefix)) {
+			best = sc
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	return best.DriveID
 }
 
 // hash digests secret || pepper with argon2id and returns a base64-encoded

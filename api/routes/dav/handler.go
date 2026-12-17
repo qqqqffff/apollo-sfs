@@ -495,7 +495,7 @@ func (h *Handler) upload(c *gin.Context, link *models.FileServerLink, user *mode
 		c.String(http.StatusInternalServerError, "server error")
 		return
 	}
-	folderID, err := sfs.ResolvePath(c.Request.Context(), q, link.UserID, parents, true)
+	folderID, err := sfs.ResolvePath(c.Request.Context(), q, link.UserID, parents, true, nil)
 	if err != nil {
 		_ = tx.Rollback()
 		c.String(http.StatusConflict, "cannot create destination folder")

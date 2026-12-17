@@ -61,6 +61,7 @@ type Handler struct {
 	files   FileServicer
 	presign PresignServicer
 	keys    APIKeyAuthorizer
+	mgr     APIKeyManager // /api-key/* routes; nil until SetKeyManager
 }
 
 // NewHandler wires an SFS Handler.

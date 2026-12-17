@@ -14,11 +14,13 @@ import { AccountBadges } from '../components/GroupBadge'
 import { NotificationBell } from '../components/NotificationBell'
 import { OnboardingGuideProvider } from '../context/OnboardingGuideContext'
 import type { UserBan } from '../types/api'
+import { rememberPendingKeyDisable, takePendingKeyDisable } from '../utils/pendingKeyDisable'
 
 export const Route = createFileRoute('/_auth')({
-  beforeLoad: async ({ context }) => {
+  beforeLoad: async ({ context, location }) => {
     const result = await context.auth.validateAuth()
     if (!result) {
+      rememberPendingKeyDisable(location)
       throw redirect({ to: '/login', search: { social_error: undefined, link_provider: undefined, link_email: undefined, link_username: undefined } })
     }
     if (result === 'banned' || result === 'suspended') {
@@ -42,6 +44,12 @@ function RouteComponent() {
   const [banModal, setBanModal] = useState<BanModalMode | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const adminMenuRef = useRef<HTMLDivElement>(null)
+
+  // Resume an API key "disable" link that was interrupted by sign-in.
+  useEffect(() => {
+    const id = takePendingKeyDisable()
+    if (id) navigate({ to: '/settings/api-keys' as never, search: { disable: id } as never })
+  }, [navigate])
 
   const logoutMutation = useMutation({
     mutationFn: logout,

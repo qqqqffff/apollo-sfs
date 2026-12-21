@@ -57,6 +57,7 @@ sudo ./deploy.sh restart   # restart this node's services + health check (+ hear
 sudo ./deploy.sh update    # drift report, then review/update/repair every deployed resource
 ./deploy.sh release        # build + push images and redeploy (the original deploy.sh;
                            # ./deploy.sh --services …, --deploy-only, --migrate still work)
+sudo ./deploy.sh subapp budjit deploy   # a sub-application from a sibling repo (lib/subapp.sh)
 ./deploy.sh --test …       # any of the above, changing nothing (prints mutations, diffs files)
 ```
 

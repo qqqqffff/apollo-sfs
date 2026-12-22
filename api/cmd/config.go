@@ -67,6 +67,12 @@ type Config struct {
 	// Must be 32 or 64 bytes (AES-128 or AES-256). Set via SESSION_KEY env var.
 	SessionKey string
 
+	// HandoffBudjitSecret is the shared secret Budj.It's backend presents (header
+	// X-Handoff-Secret) to redeem a sign-in handoff code. Empty disables the
+	// handoff for that audience (and the redeem endpoint, when no audience is
+	// configured). See docs/auth_handoff.md.
+	HandoffBudjitSecret string
+
 	// Cloudflare Turnstile — used to protect the interest form from bots.
 	// Get keys at https://dash.cloudflare.com/?to=/:account/turnstile
 	TurnstileSecretKey string
@@ -237,6 +243,8 @@ func loadConfig() Config {
 		DiskStatsDriveLabel:      getEnv("DISK_STATS_DRIVE_LABEL", ""),
 
 		SessionKey: requireEnv("SESSION_KEY"),
+
+		HandoffBudjitSecret: getEnv("HANDOFF_BUDJIT_SECRET", ""),
 
 		TurnstileSecretKey: requireEnv("CLOUDFLARE_TURNSTILE_SECRET_KEY"),
 		TurnstileSiteKey:   requireEnv("CLOUDFLARE_TURNSTILE_SITE_KEY"),

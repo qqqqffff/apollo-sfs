@@ -12,9 +12,12 @@ import { useNotification } from '../context/NotificationContext'
 import { BanSuspendModal } from '../components/BanSuspendModal'
 import { AccountBadges } from '../components/GroupBadge'
 import { NotificationBell } from '../components/NotificationBell'
+import { AppsMenu } from '../components/AppsMenu'
+import { SUB_APPS } from '../config/apps'
 import { OnboardingGuideProvider } from '../context/OnboardingGuideContext'
 import type { UserBan } from '../types/api'
 import { rememberPendingKeyDisable, takePendingKeyDisable } from '../utils/pendingKeyDisable'
+import { completeHandoff, takePendingHandoff } from '../utils/handoff'
 
 export const Route = createFileRoute('/_auth')({
   beforeLoad: async ({ context, location }) => {
@@ -44,12 +47,28 @@ function RouteComponent() {
   const [banModal, setBanModal] = useState<BanModalMode | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const adminMenuRef = useRef<HTMLDivElement>(null)
+  const [handoffBusy, setHandoffBusy] = useState(false)
 
   // Resume an API key "disable" link that was interrupted by sign-in.
   useEffect(() => {
     const id = takePendingKeyDisable()
     if (id) navigate({ to: '/settings/api-keys' as never, search: { disable: id } as never })
   }, [navigate])
+
+  // Resume a "sign in here, then return to a sub-application" handoff that a
+  // social sign-in interrupted (the callback always lands on /client). The
+  // remembered target was re-validated on read; on failure say why and stay.
+  useEffect(() => {
+    const ret = takePendingHandoff()
+    if (!ret) return
+    setHandoffBusy(true)
+    void completeHandoff(ret).then((result) => {
+      if (!result.ok) {
+        setHandoffBusy(false)
+        notify('error', result.message)
+      }
+    })
+  }, [notify])
 
   const logoutMutation = useMutation({
     mutationFn: logout,
@@ -141,6 +160,11 @@ function RouteComponent() {
   return (
     <OnboardingGuideProvider>
     <div className="min-h-screen bg-gray-50">
+      {handoffBusy && (
+        <div role="status" className="fixed inset-0 z-[100] bg-gray-50 flex items-center justify-center text-sm text-gray-600">
+          Signing you in&hellip;
+        </div>
+      )}
       <div className="sticky top-0 z-50">
       <nav className="bg-white border-b border-gray-200 px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
 
@@ -238,6 +262,7 @@ function RouteComponent() {
               </button>
             </>
           )}
+          <AppsMenu />
           <Link
             to="/client/profile"
             data-tour="profile-chip"
@@ -288,6 +313,21 @@ function RouteComponent() {
               <MobileNavLink to="/admin/feedback" onClick={closeMenu}>Feedback</MobileNavLink>
               <MobileNavLink to="/admin/metrics" onClick={closeMenu}>Metrics</MobileNavLink>
               <MobileNavLink to="/admin/alarm" onClick={closeMenu}>Alarms</MobileNavLink>
+            </>
+          )}
+          {SUB_APPS.length > 0 && (
+            <>
+              <div className="pt-1 pb-0.5 px-3 text-xs font-semibold text-gray-400 uppercase tracking-wider">Applications</div>
+              {SUB_APPS.map(app => (
+                <a
+                  key={app.id}
+                  href={app.url}
+                  onClick={closeMenu}
+                  className="px-3 py-2 rounded-md text-sm text-gray-600 hover:text-gray-900 hover:bg-gray-100 transition-colors"
+                >
+                  {app.name}
+                </a>
+              ))}
             </>
           )}
           <div className="mt-2 pt-2 border-t border-gray-100">

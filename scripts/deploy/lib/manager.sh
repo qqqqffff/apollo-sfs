@@ -146,6 +146,15 @@ _mgr_env_step() {
       fi
       continue
     fi
+    # `auto` secrets (shared with sub-applications) are generated without a
+    # prompt, on fresh and existing .env files alike.
+    if [[ "$req" == auto && "$gen" != none ]]; then
+      v="$(_mgr_gen "$gen")" || { log_error "could not generate $name"; continue; }
+      redact_add "$v"
+      log_detail "$name generated (shared with sub-applications; see its description in scripts/deploy/env.catalog)"
+      add+=("$name=$v")
+      continue
+    fi
     [[ "$req" == required || $MGR_ENV_FRESH == 1 ]] || continue
     missing=$((missing + 1))
     local d=""

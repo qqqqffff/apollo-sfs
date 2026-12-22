@@ -312,6 +312,14 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 	bandwidthMgr := services.NewBandwidthManager()
 	routes.SetBandwidthManager(h, bandwidthMgr)
 	authHandler := auth.NewHandler(authSvc, cfg.CookieDomain, cfg.CookieSecure, cfg.TurnstileSecretKey)
+	// Sign-in handoff to sub-applications (Budj.It) — see docs/auth_handoff.md.
+	// The allow-list of audiences is exactly the map below: an audience exists
+	// only when its secret is configured.
+	handoffSvc := services.NewHandoffService(queries, map[string]string{
+		"budjit": cfg.HandoffBudjitSecret,
+	})
+	handoffHandler := auth.NewHandoffHandler(handoffSvc, cfg.AppBaseURL)
+	go handoffSvc.PurgeLoop(context.Background(), 10*time.Minute)
 	adminHandler := admin.NewHandler(queries, inviteSvc, metricsSvc, authSvc, fileSvc, registry, geoReader, cfg.DiskStatsPath, cfg.DiskStatsDriveLabel, cfg.TestRunnerURL, cfg.AppDir, shutdownCh)
 	adminHandler.SetDeploymentInfo(cfg.AppVersion, cfg.AppGitBranch)
 	adminHandler.SetRegistrationGroupService(regGroupSvc)
@@ -544,6 +552,12 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 		authGroup.POST("/social/link", authHandler.SocialLinkConfirm)
 	}
 
+	// Handoff redeem: called by a sub-application's backend, not by browsers,
+	// so it sits outside authGroup (whose 10 req/min per-IP bucket would throttle
+	// every sign-in once they share the backend's address). Authenticated by
+	// X-Handoff-Secret; nginx answers 404 for it on the public vhost.
+	v1.POST("/auth/handoff/redeem", mw.APIRateLimit(), handoffHandler.Redeem)
+
 	// ── Mobile auth — token-based (no session cookie) ─────────────────────
 	mobileAuthGroup := v1.Group("/mobile/auth")
 	mobileAuthGroup.Use(mw.RateLimit())
@@ -564,6 +578,8 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 	})
 	{
 		protected.GET("/me", h.Me)
+		// Mint a one-time code for "sign in on Apollo, then return" to a sub-app.
+		protected.POST("/auth/handoff", handoffHandler.Create)
 		// Provisions the app-side user record after a brokered (Keycloak IdP)
 		// login. Lives here (not in mobileAuthGroup) because it requires a valid
 		// brokered access token, which RequireAuth validates.

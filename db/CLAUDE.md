@@ -79,6 +79,8 @@ To add a migration:
 
 **Never modify already-applied migration files.** Write a new one instead. Migrations must stay idempotent: fresh installs apply them right after the base schema files (see above), existing databases apply them on demand.
 
+`069_auth_handoff_codes.sql` adds `auth_handoff_codes`: 60-second, single-use, SHA-256-hashed codes for the sub-application sign-in handoff (`docs/auth_handoff.md`). It keeps the signed-in identity as one opaque JSONB `identity` snapshot rather than `user_id`/`username` columns, so it deliberately stays out of `db/user_merge.go` (rows are ephemeral credentials, not references to a user), and has RLS enabled with no policy so `apollo_api_rls` (inside `ForUser`/`ForOwner`) can't touch it — only the API's bare pool can.
+
 ## Row-Level Security
 
 RLS is enabled on `files`, `folders`, `api_keys`, `api_key_scopes`, `api_key_retired_secrets`, `api_key_usage`, `math_game_scores`, `recognition_detections`, `recognition_groups`, and `recognition_group_members` (`recognition_jobs` deliberately has none — the background worker is its only consumer, mirroring `email_queue`). Before executing any query against those tables, the API calls:

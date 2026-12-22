@@ -401,6 +401,12 @@ sudo ./deploy.sh subapp budjit deploy --test   # the same, changing nothing
 
 `./deploy.sh update` lists each sub-application's state in its drift report.
 
+A sub-application that signs users in through Apollo (Budj.It) shares one secret with the API,
+`HANDOFF_BUDJIT_SECRET`. `./deploy.sh deploy|update` generates it in Apollo's `.env` without a
+prompt (env.catalog kind `auto`); the sub-application's own deploy reads it from there and calls the
+API at `http://apollo-sfs_api:8080` over the shared overlay network. The contract is in
+`docs/auth_handoff.md`.
+
 After a **manager handover** the sub-application's database and Keycloak client have moved with
 Apollo's data, but its repository and its own `deploy/.env` have not: copy both to the new
 manager, then run its `deploy` command there. `docker stack rm apollo-sfs` cannot remove the

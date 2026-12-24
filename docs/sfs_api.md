@@ -2,7 +2,7 @@
 
 The SFS API gives premium subscribers programmatic, S3-style access to their existing apollo-sfs storage allocation. It uses the same encrypted MinIO backing, the same per-user drive routing, and the same row-level security as the web UI — the API is a different lens onto identical data.
 
-Everything described here lives under `/api/v1/sfs/`. All endpoints are POST; all request and response bodies are JSON.
+Everything described here lives under `/api/v1/sfs/`. All endpoints are POST except `GET /api/v1/sfs/api-key/info`; all request and response bodies are JSON.
 
 ---
 
@@ -14,7 +14,23 @@ Every request must carry an API key in the `Authorization` header:
 Authorization: Bearer sfs_<prefix>_<secret>
 ```
 
-Keys are issued from `https://files.example.com/settings/api-keys` and shown exactly once. Lost the secret? Revoke the old key and issue a new one — the database only stores the argon2id hash.
+Keys are issued from `https://files.example.com/settings/api-keys` and the secret is shown exactly once (and once more at every rotation). Lost the secret? Rotate the key from the website to get a new one — the database only stores the argon2id hash.
+
+A key can be **paused** (from the website or `POST /api-key/disable`); a paused key gets `403 api key is disabled` on every bucket endpoint.
+
+### Rotation, grace windows, and `X-API-Key-Warning`
+
+Rotating a key (from the website or `POST /api/v1/sfs/api-key/rotate`) mints a new prefix and secret on the same key — same id, scopes, settings, and metrics. The previous secret keeps working for the owner's **grace window**: 14 days by default, adjustable from immediately (0) to 30 days on the Profile page. Rotating a paused key from the website retires its old secret immediately.
+
+Each key also has a **rotation interval** ("rotates in N days", 0 = never, max 365). Past its rotation date the current secret keeps working for the grace window, then is rejected with `401` until the key is rotated (from the website — an API rotate needs a secret that still works).
+
+Every response to a request made with a secret on borrowed time — a rotated-out secret, or a current one past its rotation date — carries:
+
+```
+X-API-Key-Warning: API Key used expires in hh:mm:ss.
+```
+
+Hours are not wrapped at 24 (a fresh 14-day window reads `336:00:00`). Treat the header as a signal to switch to the new secret.
 
 Free-tier accounts can call the management endpoints to list zero keys but cannot issue them; SFS requests with no key, an unknown key, or a key whose owner is non-premium all return `401`.
 
@@ -30,6 +46,8 @@ Each key carries one or more `(operation, path_prefix)` scope rules. The operati
 - `list` — covers `/list` (a `read` scope on the same prefix also satisfies `list`).
 
 The `path_prefix` is matched on directory boundaries: a scope on `photos/` covers `photos/cat.jpg` but not `photographer/headshot.jpg`. An empty prefix covers the whole bucket. A scope on `photos` (no trailing slash) covers exactly the object `photos` and anything under `photos/`.
+
+A scope can optionally be **pinned to a storage node and speed** (set through `POST /api-key/info`, below). New folders created by a `/put` or `/move` through that scope, and uploads to the bucket root, land on the pinned drive. Folders that already exist keep their own drive — a pin can't move them; migrate the folder from the website instead. Subfolders the API creates always inherit their parent's drive.
 
 A scope mismatch returns `403 scope_required` with the operation and key in the response body so the client can present a useful error.
 
@@ -171,15 +189,99 @@ Scopes needed: `delete` on `key` **and** `write` on `new_key`.
 
 ---
 
+## Key management
+
+These endpoints act on the key in the `Authorization` header itself — no website session needed. They share the per-IP and per-key rate limits above and count toward the key's metrics. Changing the key requires its **current** secret: a rotated-out secret in its grace window gets `403` here (it may only `GET /api-key/info`).
+
+### `POST /api/v1/sfs/api-key/rotate`
+
+Rotates the key. No request body.
+
+```json
+{
+  "raw_key": "sfs_Q2xb3k8yZ0A_....",
+  "key": { "id": "4f1c…", "name": "backup", "key_prefix": "Q2xb3k8yZ0A", "rotated_at": "2026-12-01T15:04:05Z", "next_rotation_at": "2027-03-01T15:04:05Z", "…": "…" },
+  "previous_key": {
+    "key_prefix": "Fk2mA9q1pXc",
+    "valid_until": "2026-12-15T15:04:05Z",
+    "grace_days": 14,
+    "grace_seconds": 1209600
+  }
+}
+```
+
+`raw_key` is shown only in this response. `previous_key.valid_until` equals `key.rotated_at` (and `grace_seconds` is `0`) when the owner's grace window is 0. If the owner turned on rotation emails, they get one with a one-click link to disable the key. A paused key can't be rotated through the API (`403`).
+
+### `POST /api/v1/sfs/api-key/disable` · `POST /api/v1/sfs/api-key/enable`
+
+Pause or resume the key. No request body. Both are idempotent.
+
+```json
+{ "id": "4f1c…", "enabled": false, "disabled_at": "2026-12-01T15:04:05Z", "disabled_via": "api" }
+```
+
+A paused key still authenticates on these two routes (and `GET /api-key/info`) so it can be resumed — **unless it was paused from the website** (`disabled_via: "web"`, e.g. via the rotation email's "Disable this API key" button). That pause is the owner's "this wasn't me" switch, so `/enable` refuses it with `403`; only the website can resume it.
+
+### `GET /api/v1/sfs/api-key/info`
+
+```json
+{
+  "id": "4f1c…",
+  "name": "backup",
+  "key_prefix": "Q2xb3k8yZ0A",
+  "secret_status": "current",
+  "enabled": true,
+  "disabled_via": null,
+  "scopes": [
+    {
+      "path_prefix": "photos",
+      "operations": ["list", "read", "write"],
+      "storage_node": { "id": "9b0e…", "name": "pi5" },
+      "speed": "fast",
+      "pinned": true
+    }
+  ],
+  "rate_limit_per_min": 300,
+  "rate_limit_bounds": { "min": 1, "max": 1000 },
+  "rotation_days": 90,
+  "rotation_bounds": { "min": 0, "max": 365 },
+  "last_rotated_at": "2026-12-01T15:04:05Z",
+  "next_rotation_at": "2027-03-01T15:04:05Z",
+  "notifications": { "rotation": true, "weekly_usage": false, "rate_limit_alert": false },
+  "created_at": "2026-06-01T12:00:00Z",
+  "last_used_at": "2026-12-01T15:03:59Z"
+}
+```
+
+Scopes are grouped per path. `storage_node`/`speed` is where that path's new files land: the pinned drive when `pinned` is true, otherwise the folder's own drive (or the primary drive if the folder doesn't exist yet). `secret_status` is `"retired"` when called with a rotated-out secret.
+
+### `POST /api/v1/sfs/api-key/info`
+
+Partially updates the key; send only the fields to change. Returns the updated info (same shape as `GET`), so a `GET` body can be edited and posted straight back.
+
+| Field | Rules |
+| ----- | ----- |
+| `name` | Non-empty. |
+| `scopes` | Replaces **all** scopes. Each: `path_prefix`, `operations` (any of `read`, `write`, `delete`, `list`), optional `storage_node` (server id or name, or the `{id, name}` object from `GET`) and `speed` (`"fast"` or `"standard"`). Give either or both to pin a drive; `"pinned": false` (or neither) leaves the scope unpinned. |
+| `rate_limit_per_min` | Within `rate_limit_bounds` (1–1000). |
+| `rotation_days` | Within `rotation_bounds` (0 = never, max 365). A new value counts from today; the same value keeps the current schedule. |
+| `notifications` | Any of `rotation`, `weekly_usage`, `rate_limit_alert` (booleans). |
+| `id`, `key_prefix`, `last_rotated_at` | Read-only. Sending a different value is a `400`. |
+
+Storage pinning is checked against the owner's allocations: a node/speed the owner has no drive on is `403`; a node/speed matching more than one of their drives is `400` (give both); a `path_prefix` that already exists on a different drive is `409`.
+
+---
+
 ## Error codes
 
 | Status | When                                                                          |
 | ------ | ----------------------------------------------------------------------------- |
 | `200`  | Success. (`/put` returns the same 200 — the URL is the work product.)        |
 | `400`  | Malformed key (leading `/`, `..`, control characters, > 32 deep, etc.)        |
-| `401`  | Missing / unknown / revoked / expired key, or key's owner does not exist.     |
+| `401`  | Missing / unknown / revoked / expired key, a rotated-out secret past its grace window, a key past its rotation date + grace window, or key's owner does not exist. |
 | `402`  | Key valid but the owning user is not premium and not admin.                   |
-| `403`  | `bucket_id` mismatch, or scope rule does not cover the requested operation.   |
+| `403`  | `bucket_id` mismatch, scope rule does not cover the requested operation, key is paused, or a key-management change made with a rotated-out secret. |
+| `409`  | `POST /api-key/info`: a pinned scope's path already lives on a different drive. |
 | `404`  | Object not found in the resolved path.                                        |
 | `413`  | `size_bytes` would exceed quota.                                              |
 | `500`  | Internal error (database, MinIO, presign service).                            |
@@ -205,6 +307,8 @@ SFS endpoints inherit the standard per-IP rate limit applied to every public rou
 ```json
 { "error": "api key rate limit exceeded", "limit": 300 }
 ```
+
+Throttled requests show up in the key's metrics, and the owner can opt in (per key) to an email when a key hits its limit — at most one per key per hour.
 
 Issue separate keys per consumer if you want independent rate budgets for different scripts or apps sharing an account.
 

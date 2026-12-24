@@ -46,6 +46,9 @@ export interface APIKeyScope {
   id?: string
   operation: APIKeyOperation
   path_prefix: string
+  // Storage node + speed (drive) this scope's new folders and root-level
+  // uploads land on. null = the folder's own drive, else the primary drive.
+  drive_id?: string | null
 }
 
 export interface APIKey {
@@ -57,8 +60,22 @@ export interface APIKey {
   rate_limit_per_min: number
   created_at: string
   last_used_at: string | null
+  // Legacy hard expiry from before rotation existed; never set on new keys.
   expires_at: string | null
   revoked_at: string | null
+  // "Rotates in N days" (0 = never). The current secret is due for rotation
+  // at next_rotation_at; past it, it keeps working for the owner's grace
+  // window (Profile → API key rotation), then stops until rotated.
+  rotation_interval_days: number
+  rotated_at: string
+  next_rotation_at: string | null
+  // Paused keys reject every request. disabled_via 'web' = paused from this
+  // site, which only this site can undo.
+  disabled_at: string | null
+  disabled_via: 'web' | 'api' | null
+  notify_on_rotation: boolean
+  weekly_usage_email: boolean
+  rate_limit_alert: boolean
   scopes?: APIKeyScope[]
   matching_operations?: APIKeyOperation[]
 }
@@ -68,14 +85,49 @@ export interface APIKey {
 export const API_KEY_MAX_RATE_LIMIT_PER_MIN = 1000
 export const API_KEY_DEFAULT_RATE_LIMIT_PER_MIN = 300
 
-// Longest expiry a key can be given (10 years) — mirrors the backend's
-// binding max on ttl_days and services.MaxAPIKeyTTL. A ttl_days of 0 (no
-// expiry) is unaffected by this cap.
-export const API_KEY_MAX_TTL_DAYS = 3650
+// Longest rotation interval (1 year) — mirrors services.MaxRotationIntervalDays.
+// 0 means the key never rotates.
+export const API_KEY_MAX_ROTATION_DAYS = 365
+// Recommended cadence; keys older than these since their last rotation are
+// flagged yellow / red on the API keys page.
+export const API_KEY_ROTATION_WARN_DAYS = 90
+export const API_KEY_ROTATION_CRITICAL_DAYS = 180
+// Rotation intervals over this (or 0 = never) count as long-lived.
+export const API_KEY_LONG_LIVED_DAYS = 180
+// Grace window bounds for a rotated-out secret (user preference).
+export const API_KEY_MAX_GRACE_DAYS = 30
+export const API_KEY_DEFAULT_GRACE_DAYS = 14
 
 export interface IssuedAPIKey {
   raw_key: string
   key: APIKey
+}
+
+// RotatedAPIKey is the rotate endpoints' response: the new secret (shown once)
+// and the window the previous secret keeps working for.
+export interface RotatedAPIKey extends IssuedAPIKey {
+  previous_key: {
+    key_prefix: string
+    valid_until: string
+    grace_days: number
+    grace_seconds: number
+  }
+}
+
+export type APIKeyUsageWindow = '15m' | '30m' | '1h' | '12h' | '24h' | '48h'
+
+export interface APIKeyUsagePoint {
+  t: string
+  reads: number
+  writes: number
+  deletes: number
+  throttled: number
+}
+
+export interface APIKeyUsage {
+  window: APIKeyUsageWindow
+  step_seconds: number
+  points: APIKeyUsagePoint[]
 }
 
 export interface File {
@@ -198,6 +250,9 @@ export interface UserPreferences {
   // than in localStorage so a new browser or cleared site data doesn't replay
   // them. Both default false.
   onboarding_base_seen: boolean
+  // How long a rotated-out API key secret (or one past its rotation date)
+  // keeps working: 0 (immediately) to 30 days. Default 14.
+  api_key_grace_days: number
   onboarding_premium_seen: boolean
   created_at: string
   updated_at: string
@@ -436,6 +491,55 @@ export interface StorageAllocationChangeDetails {
   after: QuotaAllocationSnapshot[]
 }
 
+// OperationAuditDetails rides on file/folder operation entries (uploads,
+// renames, moves, deletes): how long the server took and, for uploads, how
+// fast the bytes arrived. Mirrors models.OperationAuditDetails.
+export interface OperationAuditDetails {
+  duration_ms: number
+  size_bytes?: number
+  transfer_ms?: number
+  avg_speed_bps?: number
+  chunks?: number
+  previous_name?: string
+  destination?: string
+}
+
+// RequestFailureDetails rides on *_failed / request_failed entries — a request
+// by this user that ended in a 4xx/5xx. Mirrors models.RequestFailureDetails.
+export interface RequestFailureDetails {
+  status: number
+  method: string
+  route: string
+  error?: string
+  cause?: string
+  duration_ms: number
+  repeats?: number
+}
+
+// PremiumAuditDetails rides on premium.granted/revoked/expired entries.
+export interface PremiumAuditDetails {
+  source: 'subscription' | 'self_billed' | 'admin_trial'
+  status?: string
+  reason?: string
+  plan?: string
+  period_end?: string
+}
+
+export interface AccountMergeDetails {
+  merged_accounts: DuplicateAccount[]
+  previous_username?: string
+  username: string
+  email: string
+  quota_bytes: number
+}
+
+export type AuditDetails =
+  | StorageAllocationChangeDetails
+  | OperationAuditDetails
+  | RequestFailureDetails
+  | PremiumAuditDetails
+  | AccountMergeDetails
+
 export interface AuditLog {
   id: string
   target_username: string
@@ -444,8 +548,64 @@ export interface AuditLog {
   resource_type: string | null
   resource_id: string | null
   resource_name: string | null
-  details?: StorageAllocationChangeDetails
+  details?: AuditDetails
   created_at: string
+}
+
+// ── Duplicate accounts (admin reconcile) ───────────────────────────────────
+
+export interface DuplicateAccount {
+  username: string
+  email: string
+  is_admin: boolean
+  is_premium: boolean
+  premium_expires_at?: string
+  storage_quota_bytes: number
+  storage_used_bytes: number
+  allocations: number
+  created_at: string
+  last_seen_at?: string
+  keep: boolean
+}
+
+export interface DuplicateGroup {
+  action: 'merge' | 'normalize'
+  accounts: DuplicateAccount[]
+  username: string
+  email: string
+  quota_bytes: number
+  keycloak_id?: string
+  blocker?: string
+}
+
+export interface RekeyResult {
+  checked: number
+  current: number
+  rekeyed: number
+  rekey_bytes: number
+  missing: number
+  unreadable?: string[]
+}
+
+export interface DuplicateOutcome extends DuplicateGroup {
+  status: 'merged' | 'normalized' | 'skipped' | 'failed'
+  error?: string
+  rekey?: RekeyResult
+}
+
+export interface DuplicateReconcileRun {
+  running: boolean
+  started_by: string
+  started_at: string
+  finished_at?: string
+  outcomes: DuplicateOutcome[]
+  indexes_created: boolean
+  error?: string
+}
+
+export interface DuplicateAccountsResponse {
+  groups: DuplicateGroup[]
+  run: DuplicateReconcileRun | null
 }
 
 export type BanType = 'banned' | 'suspended'

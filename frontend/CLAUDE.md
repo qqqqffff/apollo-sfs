@@ -105,6 +105,10 @@ Protected routes live under the `_auth` layout (`_auth.tsx`). Premium-only route
 
 `src/auth.tsx` wraps the app with a Keycloak OIDC provider. On load, it silently checks for an existing session and redirects to Keycloak's hosted login page if needed. The access token is attached to every API request by the TanStack Query client wrapper in `src/api/`.
 
+### Sign-in handoff to sub-applications
+
+`/login?return=<URL>` lets a sub-application (Budj.It) send visitors through Apollo's login and get them back with a one-time code (`docs/auth_handoff.md`). `utils/handoff.ts` owns it: `parseHandoffReturn` accepts only an exact `https` URL on a host from `config/apps.ts` (`SUB_APPS` entries with `handoffAudience`) — no wildcards, ports, userinfo, fragments, backslashes or whitespace — and everything else is dropped silently (`validateSearch` and every later read), so there is no open redirect. After a password login, or on arrival already signed in, `completeHandoff` calls `POST /auth/handoff` and `location.assign`s the return URL with `code` set via `URLSearchParams` (existing query preserved). Social sign-in leaves the page, so the target is kept in `sessionStorage` (`apollo_pending_handoff`, 15 min, re-validated on read) and resumed by `_auth.tsx`; a failed handoff shows a toast and falls back to `/client`. `config/apps.ts` also feeds the navbar's Apps menu (`components/AppsMenu.tsx`).
+
 ## Data Fetching Pattern
 
 Use TanStack Query throughout:

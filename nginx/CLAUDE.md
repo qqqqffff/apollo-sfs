@@ -104,6 +104,10 @@ Source files: `/etc/nginx/well-known/` (copy from `nginx/well-known/` in this re
 sudo cp -r nginx/well-known/.well-known /etc/nginx/well-known/
 ```
 
+### Sign-in handoff redeem is not public
+
+`location = /api/v1/auth/handoff/redeem { return 404; }` sits before `/api/` in the apex vhost. That endpoint is for sub-application backends (Budj.It) calling the api over the Swarm overlay network as `http://apollo-sfs_api:8080`; browsers never use it. The 404 also counts toward the `nginx-api-scan` fail2ban jail, so probers get banned. See `docs/auth_handoff.md`.
+
 ---
 
 ## Fail2ban Overview

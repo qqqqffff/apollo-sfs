@@ -1,21 +1,46 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createFileRoute, redirect, useNavigate, useSearch } from '@tanstack/react-router'
 import { MdClose } from 'react-icons/md'
 import { useAuth } from '../auth'
 import { forgotPassword } from '../api/auth'
 import { post } from '../api/client'
 import { socialLoginUrl } from '../utils/socialAuth'
+import { useNotification } from '../context/NotificationContext'
+import {
+  clearPendingHandoff,
+  completeHandoff,
+  parseHandoffReturn,
+  peekPendingHandoff,
+  rememberPendingHandoff,
+  type HandoffReturn,
+} from '../utils/handoff'
+
+interface LoginSearch {
+  social_error: string | undefined
+  link_provider: string | undefined
+  link_email: string | undefined
+  link_username: string | undefined
+  // Sub-application callback URL to return to once signed in (e.g. Budj.It).
+  // Optional so existing navigations to /login need not mention it. Only values
+  // that pass parseHandoffReturn survive validateSearch.
+  return?: string
+}
 
 export const Route = createFileRoute('/login')({
-  validateSearch: (search: Record<string, unknown>) => ({
+  validateSearch: (search: Record<string, unknown>): LoginSearch => ({
     social_error:   typeof search.social_error   === 'string' ? search.social_error   : undefined,
     link_provider:  typeof search.link_provider  === 'string' ? search.link_provider  : undefined,
     link_email:     typeof search.link_email     === 'string' ? search.link_email     : undefined,
     link_username:  typeof search.link_username  === 'string' ? search.link_username  : undefined,
+    // Anything but an exact allow-listed https sub-app URL is dropped silently.
+    return:         parseHandoffReturn(search.return) ? (search.return as string) : undefined,
   }),
-  beforeLoad: async ({ context }) => {
+  beforeLoad: async ({ context, search }) => {
     const result = await context.auth.validateAuth()
     if (result && result !== 'banned' && result !== 'suspended') {
+      // Already signed in and asked to return to a sub-application: stay on the
+      // page; the component performs the handoff (and falls back to /client).
+      if (parseHandoffReturn((search as LoginSearch).return)) return
       throw redirect({
         to: '/client',
         search: {
@@ -37,9 +62,53 @@ const SOCIAL_ERROR_MESSAGES: Record<string, string> = {
 
 function RouteComponent() {
   const navigate = useNavigate()
-  const { social_error, link_provider, link_email, link_username } = useSearch({ from: '/login' })
-  const { login } = useAuth()
+  const { social_error, link_provider, link_email, link_username, return: returnParam } = useSearch({ from: '/login' })
+  const { login, isAuthenticated } = useAuth()
+  const { notify } = useNotification()
   const [showForgot, setShowForgot] = useState(false)
+  const [handingOff, setHandingOff] = useState(false)
+
+  // Where to go back to after sign-in: the `return` param, or — when a social
+  // sign-in failed/needs linking and bounced back here without it — the one
+  // remembered before leaving (re-validated on read).
+  const urlReturn = parseHandoffReturn(returnParam)
+  const returnTarget: HandoffReturn | null =
+    urlReturn ?? (social_error || link_provider ? peekPendingHandoff() : null)
+
+  const handoffStarted = useRef(false)
+  const goToApp = () => navigate({ to: '/client', search: { file: undefined, folder: undefined } })
+
+  // Sends the browser back to the sub-application with a one-time code. If the
+  // API refuses, say so here and carry on to Apollo's own home page.
+  async function startHandoff(target: HandoffReturn) {
+    if (handoffStarted.current) return
+    handoffStarted.current = true
+    setHandingOff(true)
+    const result = await completeHandoff(target)
+    if (!result.ok) {
+      handoffStarted.current = false
+      setHandingOff(false)
+      notify('error', result.message)
+      goToApp()
+    }
+  }
+
+  // Already signed in when the page opened (beforeLoad let us stay): go straight back.
+  useEffect(() => {
+    if (isAuthenticated && urlReturn) void startHandoff(urlReturn)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAuthenticated, returnParam])
+
+  // A bare /login visit (no return, not mid social sign-in) drops any stale remembered target.
+  useEffect(() => {
+    if (!urlReturn && !social_error && !link_provider) clearPendingHandoff()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Social sign-in leaves the page; remember where to come back to.
+  function rememberReturnForSocial() {
+    if (returnTarget) rememberPendingHandoff(returnTarget)
+  }
 
   const socialErrorMessage = social_error
     ? (SOCIAL_ERROR_MESSAGES[social_error] ?? 'Sign-in failed. Please try again.')
@@ -49,7 +118,11 @@ function RouteComponent() {
     <div className="flex-1 bg-gray-50 flex items-center justify-center px-4 py-10">
       <div className="w-full max-w-sm">
         <div className="bg-white rounded-xl border border-gray-200 shadow-sm p-8">
-          {link_provider && link_email ? (
+          {handingOff ? (
+            <p role="status" className="text-sm text-gray-600 text-center py-6">
+              Signing you in&hellip;
+            </p>
+          ) : link_provider && link_email ? (
             <LinkAccountForm
               provider={link_provider}
               email={link_email}
@@ -67,6 +140,7 @@ function RouteComponent() {
 
               <SignInForm
                 onSuccess={(role) => {
+                  if (returnTarget) { void startHandoff(returnTarget); return }
                   if (role === 'admin') navigate({ to: '/admin/users' })
                   else navigate({ to: '/client', search: { file: undefined, folder: undefined } })
                 }}
@@ -83,6 +157,7 @@ function RouteComponent() {
               <div className="mt-4 flex flex-col gap-3">
                 <a
                   href={socialLoginUrl('google')}
+                  onClick={rememberReturnForSocial}
                   className="flex items-center justify-center gap-2.5 px-4 py-2 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 text-sm font-medium text-gray-700 transition-colors no-underline"
                 >
                   <GoogleIcon className="w-4 h-4 shrink-0" />
@@ -90,6 +165,7 @@ function RouteComponent() {
                 </a>
                 <a
                   href={socialLoginUrl('apple')}
+                  onClick={rememberReturnForSocial}
                   className="flex items-center justify-center gap-2.5 px-4 py-2 rounded-lg border border-gray-900 bg-gray-900 hover:bg-gray-800 text-sm font-medium text-white transition-colors no-underline"
                 >
                   <AppleIcon className="w-4 h-4 shrink-0" />
@@ -97,6 +173,7 @@ function RouteComponent() {
                 </a>
                 <a
                   href={socialLoginUrl('microsoft')}
+                  onClick={rememberReturnForSocial}
                   className="flex items-center justify-center gap-2.5 px-4 py-2 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 text-sm font-medium text-gray-700 transition-colors no-underline"
                 >
                   <MicrosoftIcon className="w-4 h-4 shrink-0" />

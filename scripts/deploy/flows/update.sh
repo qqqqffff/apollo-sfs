@@ -59,7 +59,7 @@ update_step_repo() {
 update_step_drift() {
   local fn line sev area msg n_warn=0 n_crit=0
   local -a rows=("AREA|STATUS|FINDING")
-  for fn in drift_system drift_nodestatus drift_cluster drift_manager drift_drives drift_roles drift_stack; do
+  for fn in drift_system drift_nodestatus drift_cluster drift_manager drift_drives drift_roles drift_stack drift_subapps; do
     declare -F "$fn" >/dev/null || continue
     while IFS='|' read -r sev area msg; do
       [[ -n "$sev" ]] || continue

@@ -2,6 +2,7 @@ package sfs
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -70,6 +71,11 @@ func (h *Handler) requireScope(c *gin.Context, op, key string) bool {
 }
 
 func (h *Handler) audit(ctx *gin.Context, user *models.User, action string, key string) {
+	h.auditTimed(ctx, user, action, key, time.Time{})
+}
+
+// auditTimed is audit for an operation that started at start (zero: untimed).
+func (h *Handler) auditTimed(ctx *gin.Context, user *models.User, action string, key string, start time.Time) {
 	keyIDRaw, _ := ctx.Get(ctxAPIKeyID)
 	keyID, _ := keyIDRaw.(uuid.UUID)
 	resourceType := "sfs_object"
@@ -81,9 +87,18 @@ func (h *Handler) audit(ctx *gin.Context, user *models.User, action string, key 
 		ResourceType:   &resourceType,
 		ResourceID:     uuidPtrOrNil(keyID),
 		ResourceName:   &resourceName,
+		Details:        timedDetails(start),
 	}); err != nil {
 		log.Printf("sfs audit %q: %v", action, err)
 	}
+}
+
+// timedDetails renders the duration since start, or nil when untimed.
+func timedDetails(start time.Time) json.RawMessage {
+	if start.IsZero() {
+		return nil
+	}
+	return models.NewOperationDetails(start).JSON()
 }
 
 func uuidPtrOrNil(u uuid.UUID) *uuid.UUID {
@@ -156,9 +171,8 @@ func (h *Handler) Put(c *gin.Context) {
 		return
 	}
 
-	userID, err := uuid.Parse(user.Username)
+	userID, err := h.ownerID(c, user)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "invalid user id"})
 		return
 	}
 	q, tx, err := h.pool.ForUser(c.Request.Context(), userID)
@@ -167,7 +181,10 @@ func (h *Handler) Put(c *gin.Context) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	folderID, err := ResolvePath(c.Request.Context(), q, userID, parsed.Segments, true)
+	// A scope pinned to a storage node + speed places new folders (and
+	// root-level uploads) on that drive; existing folders keep their own.
+	scopeDrive := services.ScopeDriveFor(h.scopes(c), "write", parsed.FullPath)
+	folderID, err := ResolvePath(c.Request.Context(), q, userID, parsed.Segments, true, scopeDrive)
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -177,13 +194,16 @@ func (h *Handler) Put(c *gin.Context) {
 		return
 	}
 
-	var folderIDStr *string
+	var folderIDStr, driveIDStr *string
 	if folderID != nil {
 		s := folderID.String()
 		folderIDStr = &s
+	} else if scopeDrive != nil {
+		s := scopeDrive.String()
+		driveIDStr = &s
 	}
 	token, expires, err := h.presign.IssueForUpload(
-		user.Username, user.Username, folderIDStr, nil, req.SizeBytes, false, presignedUploadTTL,
+		user.Username, user.Username, folderIDStr, driveIDStr, req.SizeBytes, false, presignedUploadTTL,
 	)
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "presign"})
@@ -243,7 +263,10 @@ func (h *Handler) Get(c *gin.Context) {
 	if err != nil {
 		return
 	}
-	userID, _ := uuid.Parse(user.Username)
+	userID, err := h.ownerID(c, user)
+	if err != nil {
+		return
+	}
 	token, expires, err := h.presign.IssueForFile(
 		file.ID.String(), userID.String(), user.Username,
 		services.PresignActionDownload, presignedDownloadTTL,
@@ -318,12 +341,17 @@ func (h *Handler) Delete(c *gin.Context) {
 		return
 	}
 	snapshot := BuildMetadata(file, user, parsed.FullPath)
-	userID, _ := uuid.Parse(user.Username)
+	userID, err := h.ownerID(c, user)
+	if err != nil {
+		return
+	}
+	start := time.Now()
 	if err := h.files.Delete(c.Request.Context(), file.ID, userID, user.Username); err != nil {
+		_ = c.Error(err)
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "delete failed"})
 		return
 	}
-	h.audit(c, user, "sfs.delete", parsed.FullPath)
+	h.auditTimed(c, user, "sfs.delete", parsed.FullPath, start)
 	c.JSON(http.StatusOK, gin.H{"metadata": snapshot})
 }
 
@@ -361,9 +389,8 @@ func (h *Handler) List(c *gin.Context) {
 		limit = maxListLimit
 	}
 
-	userID, err := uuid.Parse(user.Username)
+	userID, err := h.ownerID(c, user)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "invalid user id"})
 		return
 	}
 	q, tx, err := h.pool.ForUser(c.Request.Context(), userID)
@@ -440,14 +467,19 @@ func (h *Handler) Move(c *gin.Context) {
 	if err != nil {
 		return
 	}
-	userID, _ := uuid.Parse(user.Username)
+	userID, err := h.ownerID(c, user)
+	if err != nil {
+		return
+	}
+	start := time.Now()
 	q, tx, err := h.pool.ForUser(c.Request.Context(), userID)
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "begin tx"})
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	dstFolderID, err := ResolvePath(c.Request.Context(), q, userID, dst.Segments, true)
+	dstFolderID, err := ResolvePath(c.Request.Context(), q, userID, dst.Segments, true,
+		services.ScopeDriveFor(h.scopes(c), "write", dst.FullPath))
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -479,16 +511,15 @@ func (h *Handler) Move(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "commit"})
 		return
 	}
-	h.audit(c, user, "sfs.move", src.FullPath+" -> "+dst.FullPath)
+	h.auditTimed(c, user, "sfs.move", src.FullPath+" -> "+dst.FullPath, start)
 	c.JSON(http.StatusOK, gin.H{"metadata": BuildMetadata(file, user, dst.FullPath)})
 }
 
 // resolveFile walks parsed.Segments to find the target folder, then
 // finds the file by name within. Centralises NOT-FOUND mapping.
 func (h *Handler) resolveFile(c *gin.Context, user *models.User, parsed *ParsedKey) (*models.File, error) {
-	userID, err := uuid.Parse(user.Username)
+	userID, err := h.ownerID(c, user)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "invalid user id"})
 		return nil, err
 	}
 	q, tx, err := h.pool.ForUser(c.Request.Context(), userID)

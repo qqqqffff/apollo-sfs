@@ -41,8 +41,11 @@ type UserPreferences struct {
 	// to be localStorage keys, which replayed the tour on every new browser,
 	// new device, or cleared-site-data login. Both default false; the
 	// "Replay guide" links on the Profile page bypass them entirely.
-	OnboardingBaseSeen    bool      `json:"onboarding_base_seen" db:"onboarding_base_seen"`
-	OnboardingPremiumSeen bool      `json:"onboarding_premium_seen" db:"onboarding_premium_seen"`
-	CreatedAt             time.Time `json:"created_at" db:"created_at"`
-	UpdatedAt             time.Time `json:"updated_at" db:"updated_at"`
+	OnboardingBaseSeen    bool `json:"onboarding_base_seen" db:"onboarding_base_seen"`
+	OnboardingPremiumSeen bool `json:"onboarding_premium_seen" db:"onboarding_premium_seen"`
+	// APIKeyGraceDays is how long a rotated-out SFS API key secret (or one past
+	// its rotation date) keeps working: 0 (immediately) to 30 days. Default 14.
+	APIKeyGraceDays int       `json:"api_key_grace_days" db:"api_key_grace_days"`
+	CreatedAt       time.Time `json:"created_at" db:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at" db:"updated_at"`
 }

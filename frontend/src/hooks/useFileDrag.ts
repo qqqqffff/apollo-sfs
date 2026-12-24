@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { File as ApiFile, Folder } from '../types/api'
 
 const FILE_DRAG_TYPE = 'application/x-apollo-file'
@@ -80,6 +80,8 @@ export function useFileDrag(
   const draggingFileIdRef = useRef<string | null>(null)
   const draggingFolderIdRef = useRef<string | null>(null)
   const startFrameRef = useRef<number | null>(null)
+  const endListenerCleanupRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => endListenerCleanupRef.current?.(), [])
 
   // A browser finishes setting up a native drag session only after the
   // dragstart handler returns, and if the source node is moved before that
@@ -105,7 +107,23 @@ export function useFileDrag(
   // Both halves are covered against real Chromium in
   // src/__tests__/e2e/dnd-depth.spec.ts. jsdom cannot reproduce any of it —
   // synthetic events have no native drag session behind them.
-  function beginDrag(kind: 'file' | 'folder', id: string) {
+  //
+  // Ending the drag has its own trap. The browser fires `dragend` on the
+  // source node, and React only sees events that bubble up to its root — so
+  // once a hover-open navigates away and unmounts the source row, the detached
+  // node's dragend never reaches the React onDragEnd handler, and the drag
+  // state (grayed-out row, floating drop panel) stays stuck forever after the
+  // drop. So endDrag is also wired natively: a listener attached directly to
+  // the source node (fires even while detached), plus a document-level drop
+  // listener as a second line of defence.
+  function beginDrag(kind: 'file' | 'folder', id: string, source: EventTarget) {
+    detachEndListeners()
+    source.addEventListener('dragend', endDrag)
+    document.addEventListener('drop', endDrag)
+    endListenerCleanupRef.current = () => {
+      source.removeEventListener('dragend', endDrag)
+      document.removeEventListener('drop', endDrag)
+    }
     if (kind === 'file') draggingFileIdRef.current = id
     else draggingFolderIdRef.current = id
     if (startFrameRef.current !== null) cancelAnimationFrame(startFrameRef.current)
@@ -116,7 +134,13 @@ export function useFileDrag(
     })
   }
 
+  function detachEndListeners() {
+    endListenerCleanupRef.current?.()
+    endListenerCleanupRef.current = null
+  }
+
   function endDrag() {
+    detachEndListeners()
     if (startFrameRef.current !== null) {
       cancelAnimationFrame(startFrameRef.current)
       startFrameRef.current = null
@@ -153,7 +177,7 @@ export function useFileDrag(
     return {
       draggable: true as const,
       onDragStart(e: React.DragEvent) {
-        beginDrag('file', file.id)
+        beginDrag('file', file.id, e.currentTarget)
         e.dataTransfer.effectAllowed = 'move'
         e.dataTransfer.setData(FILE_DRAG_TYPE, file.id)
         const selection = getSelectionSnapshot?.(file.id, 'file')
@@ -173,7 +197,7 @@ export function useFileDrag(
     return {
       draggable: true as const,
       onDragStart(e: React.DragEvent) {
-        beginDrag('folder', folder.id)
+        beginDrag('folder', folder.id, e.currentTarget)
         e.dataTransfer.effectAllowed = 'move'
         e.dataTransfer.setData(FOLDER_DRAG_TYPE, folder.id)
         const selection = getSelectionSnapshot?.(folder.id, 'folder')

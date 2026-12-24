@@ -213,6 +213,50 @@ test.describe('drag-and-drop move at depth', () => {
     await page.waitForTimeout(300)
 
     expect(moves).toEqual([{ fileId: 'fi9', targetFolderId: 'sub3' }])
+    // The source row was unmounted by the navigation, so its dragend never
+    // reaches React's root — the drag state must still be torn down.
+    await expect(page.getByText('Drop here to move into "Nested A"')).toHaveCount(0)
+  })
+
+  // The user-reported shape of the bug above: spring into a folder, then drop
+  // onto its "move into" banner. The dropped file then lists in that folder
+  // and must not stay grayed out (opacity-40 keyed on the dragged id), and the
+  // banner must not stay stuck on screen.
+  test('drag state is cleared after dropping into a sprung-open folder', async ({ page }) => {
+    const moves = await captureMoves(page)
+    await page.goto('/client?folder=fold1')
+
+    const src = page.getByText('inside.txt', { exact: true })
+    const row = page.getByText('Nested A', { exact: true })
+    await expect(src).toBeVisible()
+    const s = (await src.boundingBox())!
+    const r = (await row.boundingBox())!
+
+    await page.mouse.move(s.x + s.width / 2, s.y + s.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(s.x + s.width / 2 + 8, s.y + s.height / 2 + 8, { steps: 4 })
+    await page.mouse.move(r.x + r.width / 2, r.y + r.height / 2, { steps: 10 })
+    await page.mouse.move(r.x + r.width / 2 + 1, r.y + r.height / 2, { steps: 2 })
+    await page.waitForTimeout(1400)
+    await expect(page).toHaveURL(/folder=sub1/)
+
+    // After the move the file lists in the folder it landed in.
+    await page.route('**/api/v1/folders/sub1', (rt) =>
+      rt.fulfill(contents(NESTED_A, [DEEP_C], [FILE_IN_NESTED, { ...FILE_IN_PARENT, folder_id: 'sub1' }])))
+
+    const banner = page.getByText('Drop here to move into "Nested A"')
+    await expect(banner).toBeVisible()
+    const b = (await banner.boundingBox())!
+    await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2, { steps: 10 })
+    await page.mouse.move(b.x + b.width / 2 + 2, b.y + b.height / 2, { steps: 2 })
+    await page.mouse.up()
+
+    expect(moves).toEqual([{ fileId: 'fi9', targetFolderId: 'sub1' }])
+    await expect(banner).toHaveCount(0)
+    await expect(page.getByText('Drop here to move to the parent folder')).toHaveCount(0)
+    const moved = page.getByText('inside.txt', { exact: true })
+    await expect(moved).toBeVisible()
+    await expect(page.locator('.opacity-40', { has: moved })).toHaveCount(0)
   })
 
   test('moves a folder onto a sibling folder inside a folder', async ({ page }) => {

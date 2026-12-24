@@ -48,7 +48,8 @@ Nothing is wiped or restarted without a confirmation. Run the manager first, the
 | `./deploy.sh deploy` | any node (root) | Provision or adopt this node: name → cluster discovery/membership → background status service → manager infrastructure (manager only) → drives → roles & storage allocation → services → health check + heartbeat. |
 | `./deploy.sh restart` | any node (root) | Restart every Docker service running on this node, health-check services + drives, heartbeat the manager (workers). Requires a valid `node.json`. |
 | `./deploy.sh update` | any node (root) | Drift report, then walk the deploy steps with current values as defaults (keep / change / repair). Requires a valid `node.json`. |
-| `./deploy.sh release` | manager | The original deploy.sh: build + push images, redeploy the stack. Old flags (`--services`, `--deploy-only`, `--migrate`, `--registry`, `--tag`, `-y`) still work without the word `release`. |
+| `./deploy.sh release` | manager | The original deploy.sh: build + push images, redeploy the stack. Old flags (`--services`, `--deploy-only`, `--migrate`, `--registry`, `--tag`, `-y`) still work without the word `release`. These are **release-only**: `deploy`, `restart` and `update` take no options and refuse any (`deploy --migrate` used to silently skip the migration). |
+| `./deploy.sh subapp NAME COMMAND` | manager (root) | Deploy a sub-application: see [Sub-applications](#sub-applications). |
 | `./deploy.sh` | | Interactive menu. |
 
 Global flags: `--test` (aliases `--dry-run`, `-n`), `--keep-sandbox`,
@@ -93,6 +94,7 @@ Real mode refuses to run on WSL and requires systemd as PID 1.
 | `scripts/node-status/apollo_stack.py` | WS3 | renders `cluster/docker-stack.nodes.yml` |
 | `scripts/deploy/lib/manager.sh` | WS4 | env catalog, nginx, fail2ban, GeoIP, TLS, registry, binfmt, Keycloak, migrations |
 | `scripts/deploy/lib/release.sh` | WS4 | the original build/push/deploy flow |
+| `scripts/deploy/lib/subapp.sh` | | finds and runs sub-applications from sibling repositories |
 | `scripts/deploy/lib/handover.sh` | WS5 | manager takeover (data migration) + `handover-*` ops |
 
 ### Rules every library follows
@@ -383,6 +385,32 @@ Run `sudo ./deploy.sh deploy` on the NEW node (N) and choose "join as the new MA
    `*.handover-<ts>` (never deleted, so a stale DB can't start there), then a reminder to point
    the router's 80/443 at N. Run `./deploy.sh update` on O afterwards — it notices it is a worker
    now and offers to disable its leftover nginx/fail2ban/registry.
+
+## Sub-applications
+
+A sub-application is a separate repository checked out beside this one that runs on the
+manager with its own Swarm stack, database, Keycloak client, subdomain and secrets. It never
+changes the API, `docker-stack.yml` or `.env` here. `deploy.sh` finds it by its
+`deploy/apollo-subapp.sh`; `scripts/deploy/lib/subapp.sh` documents what that file defines.
+
+```bash
+sudo ./deploy.sh subapp                        # choose one
+sudo ./deploy.sh subapp budjit deploy          # Budj.It: https://budjit.<domain>
+sudo ./deploy.sh subapp budjit deploy --test   # the same, changing nothing
+```
+
+`./deploy.sh update` lists each sub-application's state in its drift report.
+
+A sub-application that signs users in through Apollo (Budj.It) shares one secret with the API,
+`HANDOFF_BUDJIT_SECRET`. `./deploy.sh deploy|update` generates it in Apollo's `.env` without a
+prompt (env.catalog kind `auto`); the sub-application's own deploy reads it from there and calls the
+API at `http://apollo-sfs_api:8080` over the shared overlay network. The contract is in
+`docs/auth_handoff.md`.
+
+After a **manager handover** the sub-application's database and Keycloak client have moved with
+Apollo's data, but its repository and its own `deploy/.env` have not: copy both to the new
+manager, then run its `deploy` command there. `docker stack rm apollo-sfs` cannot remove the
+shared network while a sub-application is attached to it.
 
 ## Troubleshooting
 

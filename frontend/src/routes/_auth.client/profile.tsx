@@ -1,13 +1,14 @@
 import { createFileRoute, useNavigate, Link } from '@tanstack/react-router'
 import { useEffect, useRef, useCallback, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { MdAddCircleOutline, MdArrowForward, MdAssignment, MdCheck, MdClose, MdEdit, MdFeedback, MdHistory, MdPhotoLibrary, MdRocketLaunch, MdShield, MdStorage, MdBolt, MdRefresh, MdReplay, MdSchool, MdScience } from 'react-icons/md'
+import { MdAddCircleOutline, MdArrowForward, MdAssignment, MdCheck, MdClose, MdEdit, MdFeedback, MdHistory, MdKey, MdPhotoLibrary, MdRocketLaunch, MdShield, MdStorage, MdBolt, MdRefresh, MdReplay, MdSchool, MdScience } from 'react-icons/md'
 import { FaApple } from 'react-icons/fa'
-import { meQueryOptions, updateUsername, preferencesQueryOptions, updatePreferences, updateStorageUIPreferences, updateDefaultDrive, updateSandboxPayments, updateExpansionOverride, unlinkProvider, linkProvider, lastBackupSyncQueryOptions, updateBackupReminderPreference } from '../../api/me'
+import { meQueryOptions, updateUsername, preferencesQueryOptions, updatePreferences, updateStorageUIPreferences, updateDefaultDrive, updateSandboxPayments, updateExpansionOverride, unlinkProvider, linkProvider, lastBackupSyncQueryOptions, updateBackupReminderPreference, updateAPIKeyGracePreference } from '../../api/me'
 import { formatTimeSince } from '../../components/LastSyncNote'
 import { logout } from '../../api/auth'
 import { listRoot } from '../../api/folders'
 import { ApiError } from '../../api/client'
+import { API_KEY_DEFAULT_GRACE_DAYS, API_KEY_MAX_GRACE_DAYS } from '../../types/api'
 import { StorageUpgradeModal } from '../../components/StorageUpgradeModal'
 import { PremiumUpgradeModal } from '../../components/PremiumUpgradeModal'
 import { AccountBadges } from '../../components/GroupBadge'
@@ -155,6 +156,8 @@ function RouteComponent() {
       {(user.is_premium || user.is_admin) && (
         <div data-tour="backup-reminder"><BackupReminderCard /></div>
       )}
+
+      {(user.is_premium || user.is_admin) && <APIKeyRotationCard />}
 
       {user.is_admin && (
         <SandboxPaymentsToggle
@@ -931,6 +934,72 @@ function BackupReminderCard() {
         </p>
       )}
 
+      {error && <p className="text-xs text-red-500 mt-2 mb-0">{error}</p>}
+      {saved && <p className="text-xs text-green-600 mt-2 mb-0">Preference saved.</p>}
+    </div>
+  )
+}
+
+// APIKeyRotationCard sets how long an SFS API key's previous secret keeps
+// working after the key is rotated (or after it passes its rotation date):
+// 0 (immediately) to API_KEY_MAX_GRACE_DAYS. Premium-only.
+function APIKeyRotationCard() {
+  const queryClient = useQueryClient()
+  const { data: prefs } = useQuery(preferencesQueryOptions)
+  const current = prefs?.api_key_grace_days ?? API_KEY_DEFAULT_GRACE_DAYS
+  const [days, setDays] = useState<number | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [saved, setSaved] = useState(false)
+  const value = days ?? current
+
+  const mutation = useMutation({
+    mutationFn: (d: number) => updateAPIKeyGracePreference(d),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['preferences'] })
+      setDays(null)
+      setError(null)
+      setSaved(true)
+      setTimeout(() => setSaved(false), 3000)
+    },
+    onError: (err) => setError(err instanceof ApiError ? err.message : 'Failed to save preference'),
+  })
+
+  return (
+    <div className="bg-white border border-gray-200 rounded-xl px-5 py-4">
+      <h3 className="text-sm font-semibold text-gray-800 mb-1 flex items-center gap-1.5">
+        <MdKey className="text-gray-500" /> API key rotation
+      </h3>
+      <p className="text-xs text-gray-400 mb-4">
+        After an API key is rotated — or passes its rotation date — its previous secret keeps
+        working for this long, so scripts using it have time to switch over. Requests made with
+        it carry an <code className="font-mono">X-API-Key-Warning</code> header until it stops.
+      </p>
+      <div className="flex items-center gap-3">
+        <input
+          type="range"
+          min={0}
+          max={API_KEY_MAX_GRACE_DAYS}
+          step={1}
+          value={value}
+          onChange={(e) => setDays(Number(e.target.value))}
+          aria-label="Grace window in days"
+          className="flex-1 accent-blue-600 cursor-pointer"
+        />
+        <span className="text-xs font-mono text-gray-700 w-24 text-right">
+          {value === 0 ? 'Immediately' : `${value} day${value === 1 ? '' : 's'}`}
+        </span>
+        <button
+          type="button"
+          disabled={days === null || days === current || mutation.isPending}
+          onClick={() => days !== null && mutation.mutate(days)}
+          className="px-3 py-1.5 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium disabled:opacity-40 cursor-pointer transition-colors"
+        >
+          {mutation.isPending ? 'Saving…' : 'Save'}
+        </button>
+      </div>
+      <p className="text-[11px] text-gray-400 mt-2 mb-0">
+        Default {API_KEY_DEFAULT_GRACE_DAYS} days, maximum {API_KEY_MAX_GRACE_DAYS}. Already-rotated secrets keep the window they were given; keys past their rotation date use the current setting. A paused key&rsquo;s old secret always stops immediately.
+      </p>
       {error && <p className="text-xs text-red-500 mt-2 mb-0">{error}</p>}
       {saved && <p className="text-xs text-green-600 mt-2 mb-0">Preference saved.</p>}
     </div>

@@ -35,6 +35,12 @@ export function registerWithReservation(
   return post<RegisterResponse>('/auth/register', { username, email, password, reservation_token, captcha_token })
 }
 
+// createHandoff asks the API for a one-time, 60-second code that lets the named
+// sub-application (e.g. 'budjit') sign this user in — see utils/handoff.ts.
+export function createHandoff(audience: string) {
+  return post<{ code: string }>('/auth/handoff', { audience })
+}
+
 export function logout() {
   return post<void>('/auth/logout')
 }

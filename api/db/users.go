@@ -3,12 +3,15 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/lib/pq"
 
 	"apollo-sfs.com/api/models"
+	"apollo-sfs.com/api/sanitize"
 )
 
 const userColumns = `
@@ -79,12 +82,16 @@ func (q *Queries) GetUserByUsername(ctx context.Context, username string) (*mode
 	return u, nil
 }
 
-// GetUserByEmail returns a user by their email address.
+// GetUserByEmail returns a user by their email address, ignoring case (Keycloak
+// treats addresses that way too). An exact match wins if a not-yet-reconciled
+// duplicate means there is more than one.
 // Returns sql.ErrNoRows if no user has that email.
 func (q *Queries) GetUserByEmail(ctx context.Context, email string) (*models.User, error) {
 	row := q.db.QueryRowContext(ctx, `
 		SELECT`+userColumns+`
-		FROM users WHERE email = $1
+		FROM users WHERE LOWER(email) = LOWER($1)
+		ORDER BY (email = $1) DESC, last_seen_at DESC NULLS LAST
+		LIMIT 1
 	`, email)
 	u, err := scanUser(row)
 	if err != nil {
@@ -94,14 +101,17 @@ func (q *Queries) GetUserByEmail(ctx context.Context, email string) (*models.Use
 }
 
 // CreateUser inserts a new user row. The caller is responsible for generating
-// the encrypted_key and key_nonce before calling this.
+// the encrypted_key and key_nonce before calling this, and for passing the
+// username in the canonical form (sanitize.Username) it will use afterwards —
+// it is normalized here as well so no caller can store a spelling that the
+// token's preferred_username will never match.
 func (q *Queries) CreateUser(ctx context.Context, u *models.User) error {
 	_, err := q.db.ExecContext(ctx, `
 		INSERT INTO users (
 			username, email, encrypted_key, key_nonce, master_key_version,
 			storage_used_bytes, storage_quota_bytes, created_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-	`, u.Username, u.Email, u.EncryptedKey, u.KeyNonce, u.MasterKeyVersion,
+	`, sanitize.Username(u.Username), sanitize.Email(u.Email), u.EncryptedKey, u.KeyNonce, u.MasterKeyVersion,
 		u.StorageUsedBytes, u.StorageQuotaBytes,
 	)
 	if err != nil {
@@ -376,13 +386,14 @@ func scanUserWithBanRow(rows *sql.Rows) (*models.User, error) {
 // When the sync leaves the user non-premium, any file-server mount links they
 // own are destroyed in the same statement, so a cancelled membership loses
 // DAV upload/download access on their next authenticated request.
-func (q *Queries) UpdateLastSeenAt(ctx context.Context, username string, isAdmin, isPremium bool) error {
+func (q *Queries) UpdateLastSeenAt(ctx context.Context, username string, keycloakID uuid.UUID, isAdmin, isPremium bool) error {
 	_, err := q.db.ExecContext(ctx, `
 		WITH updated AS (
 			UPDATE users
 			SET last_seen_at       = NOW(),
 			    is_admin           = $2,
 			    is_premium         = $3,
+			    keycloak_id        = COALESCE($4, keycloak_id),
 			    premium_granted_at = CASE
 			                            WHEN $3 AND premium_granted_at IS NULL THEN NOW()
 			                            ELSE premium_granted_at
@@ -393,7 +404,7 @@ func (q *Queries) UpdateLastSeenAt(ctx context.Context, username string, isAdmin
 		DELETE FROM file_server_links fsl
 		USING updated u
 		WHERE fsl.username = u.username AND NOT $3
-	`, username, isAdmin, isPremium)
+	`, username, isAdmin, isPremium, nilIfZeroUUID(keycloakID))
 	if err != nil {
 		return fmt.Errorf("UpdateLastSeenAt %q: %w", username, err)
 	}
@@ -440,21 +451,20 @@ func (q *Queries) SetUserFeedbackAccess(ctx context.Context, username string, en
 	return nil
 }
 
-// UpdateUsername renames a user in the app DB. The caller must also rename the
-// user in Keycloak so the preferred_username claim stays in sync.
+// UpdateUsername renames a user in the app DB, carrying along the columns that
+// hold a username without a foreign key (audit history, preferences, …). The
+// caller must also rename the user in Keycloak so the preferred_username claim
+// stays in sync.
 func (q *Queries) UpdateUsername(ctx context.Context, oldUsername, newUsername string) error {
-	res, err := q.db.ExecContext(ctx,
-		`UPDATE users SET username = $2 WHERE username = $1`,
-		oldUsername, newUsername,
-	)
+	tx, err := q.pool.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("UpdateUsername %q→%q: %w", oldUsername, newUsername, err)
+		return fmt.Errorf("UpdateUsername: begin: %w", err)
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return fmt.Errorf("UpdateUsername: user %q not found", oldUsername)
+	defer func() { _ = tx.Rollback() }()
+	if err := (&Queries{db: tx, pool: q.pool, rlsRole: q.rlsRole}).renameUser(ctx, oldUsername, newUsername); err != nil {
+		return err
 	}
-	return nil
+	return tx.Commit()
 }
 
 // AddStorageUsed atomically adjusts storage_used_bytes by delta (negative to subtract).
@@ -701,4 +711,36 @@ func (q *Queries) DeleteAllUserFolders(ctx context.Context, username string) err
 		return fmt.Errorf("DeleteAllUserFolders %q: %w", username, err)
 	}
 	return nil
+}
+
+// nilIfZeroUUID maps uuid.Nil to SQL NULL.
+func nilIfZeroUUID(id uuid.UUID) any {
+	if id == uuid.Nil {
+		return nil
+	}
+	return id
+}
+
+// ErrUserIDUnknown means the account's Keycloak id isn't recorded yet and its
+// username isn't one: a renamed user who hasn't signed in since migration 068.
+var ErrUserIDUnknown = errors.New("user's Keycloak id is not recorded yet")
+
+// ResolveUserID returns the Keycloak subject UUID that owns username's files
+// and folders — what ForUser and every user_id column expect. It prefers the
+// recorded keycloak_id; failing that, a username that is itself a UUID (never
+// renamed) is its own id. Requests authenticated only by an API key have just
+// the username, so they must come through here, never uuid.Parse(username).
+func (q *Queries) ResolveUserID(ctx context.Context, username string) (uuid.UUID, error) {
+	var id uuid.NullUUID
+	err := q.db.QueryRowContext(ctx, `SELECT keycloak_id FROM users WHERE username = $1`, username).Scan(&id)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("ResolveUserID %q: %w", username, err)
+	}
+	if id.Valid {
+		return id.UUID, nil
+	}
+	if parsed, perr := uuid.Parse(username); perr == nil {
+		return parsed, nil
+	}
+	return uuid.Nil, ErrUserIDUnknown
 }

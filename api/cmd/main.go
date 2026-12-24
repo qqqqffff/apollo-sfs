@@ -47,6 +47,12 @@ func main() {
 	defer pool.Close()
 
 	queries := db.New(pool)
+	// Log the login role and make ForUser transactions run as the RLS role.
+	// Fatal outside legacy mode: a deploy that can't enforce row-level
+	// security must not come up looking healthy.
+	if err := queries.SetupRoles(context.Background(), "api", cfg.DatabaseRLSRole, !cfg.DatabaseLegacy); err != nil {
+		log.Fatalf("database roles: %v (connected as %s — run ./db/apply-migrations.sh so migration 067 creates the roles and sets POSTGRES_API_PASSWORD)", err, cfg.DatabaseUser)
+	}
 
 	// ── Keycloak OIDC ────────────────────────────────────────────────────────
 	// The discovery document and JWKS are fetched from the internal Docker URL
@@ -288,6 +294,10 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 	uploadStore := services.NewUploadSessionStore()
 	presignSvc := services.NewPresignService(cfg.PresignSecret)
 	apiKeySvc := services.NewAPIKeyService(queries, []byte(cfg.SFSAPIKeyPepper))
+	// Rotation / rotation-due / rate-limit / weekly-usage emails link back to
+	// the API keys page on the public site.
+	apiKeySvc.SetNotifier(emailSvc, cfg.AppBaseURL)
+	go apiKeySvc.NotificationLoop(context.Background(), 15*time.Minute)
 	apiKeyMW := middleware.NewAPIKeyMiddleware(apiKeySvc)
 
 	h := routes.NewHandler(queries, fileSvc, folderSvc, inviteSvc, favSvc, authSvc, uploadStore, emailSvc, presignSvc, cfg.TurnstileSecretKey)
@@ -302,11 +312,20 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 	bandwidthMgr := services.NewBandwidthManager()
 	routes.SetBandwidthManager(h, bandwidthMgr)
 	authHandler := auth.NewHandler(authSvc, cfg.CookieDomain, cfg.CookieSecure, cfg.TurnstileSecretKey)
+	// Sign-in handoff to sub-applications (Budj.It) — see docs/auth_handoff.md.
+	// The allow-list of audiences is exactly the map below: an audience exists
+	// only when its secret is configured.
+	handoffSvc := services.NewHandoffService(queries, map[string]string{
+		"budjit": cfg.HandoffBudjitSecret,
+	})
+	handoffHandler := auth.NewHandoffHandler(handoffSvc, cfg.AppBaseURL)
+	go handoffSvc.PurgeLoop(context.Background(), 10*time.Minute)
 	adminHandler := admin.NewHandler(queries, inviteSvc, metricsSvc, authSvc, fileSvc, registry, geoReader, cfg.DiskStatsPath, cfg.DiskStatsDriveLabel, cfg.TestRunnerURL, cfg.AppDir, shutdownCh)
 	adminHandler.SetDeploymentInfo(cfg.AppVersion, cfg.AppGitBranch)
 	adminHandler.SetRegistrationGroupService(regGroupSvc)
 	adminHandler.SetDiscountMailer(emailSvc)
 	adminHandler.SetReconciliationService(reconcileSvc)
+	adminHandler.SetDuplicateReconciler(services.NewUserReconcileService(queries, authSvc, fileSvc))
 	// The speed test (below) needs to know about active uploads to avoid
 	// caching a probe result that overlapped real upload traffic as the
 	// "clean" sample the budget above is computed from.
@@ -325,6 +344,7 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 		StandardEndpoint: cfg.MinIOStandardEndpoint,
 	})
 	sfsHandler := sfs.NewHandler(queries, fileSvc, presignSvc, apiKeySvc)
+	sfsHandler.SetKeyManager(apiKeySvc)
 	fileServerLinkSvc := services.NewFileServerLinkService(queries, authSvc, emailSvc, cfg.AppBaseURL)
 	routes.SetFileServerLinkService(h, fileServerLinkSvc)
 	routes.SetEmailBackupService(h, services.NewEmailBackupService(queries, fileSvc, folderSvc))
@@ -410,6 +430,11 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 	alarmSvc, apiCounter := services.NewAlarmService(queries, emailSvc, adminHandler)
 	go alarmSvc.Start(context.Background())
 
+	// Every 4xx/5xx a known user hits goes into their audit log (see
+	// middleware.FailureAuditor). Mounted after authentication on each group
+	// so the user is known, and before rate limiting so 429s are seen.
+	failures := middleware.NewFailureAuditor(context.Background(), queries)
+
 	v1 := r.Group("/api/v1")
 
 	// ── Unauthenticated ──────────────────────────────────────────────────────
@@ -467,33 +492,46 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 	// so it is deployed, scaled, and isolated independently of this API.
 
 	// ── Presigned file endpoints (token auth, no session cookie required) ────
-	v1.GET("/files/:file_id/download/p", h.DownloadFilePresigned)
-	v1.GET("/files/:file_id/preview/p", h.PreviewFilePresigned)
-	v1.POST("/files/upload/p", h.UploadFilePresigned)
-	v1.POST("/files/upload/:upload_id/chunk/p", h.UploadChunkPresigned)
-	v1.POST("/files/upload/:upload_id/complete/p", h.CompleteUploadPresigned)
+	// (They attribute themselves to the token's user via middleware.SetAuditUser.)
+	v1.GET("/files/:file_id/download/p", failures.Middleware(), h.DownloadFilePresigned)
+	v1.GET("/files/:file_id/preview/p", failures.Middleware(), h.PreviewFilePresigned)
+	v1.POST("/files/upload/p", failures.Middleware(), h.UploadFilePresigned)
+	v1.POST("/files/upload/:upload_id/chunk/p", failures.Middleware(), h.UploadChunkPresigned)
+	v1.POST("/files/upload/:upload_id/complete/p", failures.Middleware(), h.CompleteUploadPresigned)
 
 	// ── SFS S3-like API (API-key auth, premium only) ─────────────────────────
 	// Authenticated via Authorization: Bearer <sfs_..._...> (NOT cookie).
 	// mw.RateLimit() runs first (anti-stuffing, shared per-IP); the per-key
 	// limit (owner-configurable up to 1000/min) runs after RequireAPIKey
 	// since it needs the resolved key row.
-	sfsGroup := v1.Group("/sfs")
-	sfsGroup.Use(mw.RateLimit(), apiKeyMW.RequireAPIKey(), apiKeyMW.RequirePremiumAPI(), apiKeyMW.RequireKeyRateLimit())
+	sfsGroup := v1.Group("/sfs/buckets")
+	sfsGroup.Use(mw.RateLimit(), apiKeyMW.RequireAPIKey(), failures.Middleware(), apiKeyMW.RequirePremiumAPI(), apiKeyMW.RequireKeyRateLimit(), apiKeyMW.RecordKeyUsage())
 	{
-		sfsGroup.POST("/buckets/:bucket_id/put", sfsHandler.Put)
-		sfsGroup.POST("/buckets/:bucket_id/get", sfsHandler.Get)
-		sfsGroup.POST("/buckets/:bucket_id/head", sfsHandler.Head)
-		sfsGroup.POST("/buckets/:bucket_id/delete", sfsHandler.Delete)
-		sfsGroup.POST("/buckets/:bucket_id/list", sfsHandler.List)
-		sfsGroup.POST("/buckets/:bucket_id/move", sfsHandler.Move)
+		sfsGroup.POST("/:bucket_id/put", sfsHandler.Put)
+		sfsGroup.POST("/:bucket_id/get", sfsHandler.Get)
+		sfsGroup.POST("/:bucket_id/head", sfsHandler.Head)
+		sfsGroup.POST("/:bucket_id/delete", sfsHandler.Delete)
+		sfsGroup.POST("/:bucket_id/list", sfsHandler.List)
+		sfsGroup.POST("/:bucket_id/move", sfsHandler.Move)
+	}
+	// Key self-management: the key in the Authorization header acts on
+	// itself. A paused key still authenticates here (so /enable can work);
+	// each handler decides what a paused key or rotated-out secret may do.
+	sfsKeyGroup := v1.Group("/sfs/api-key")
+	sfsKeyGroup.Use(mw.RateLimit(), apiKeyMW.RequireAPIKeyAllowDisabled(), failures.Middleware(), apiKeyMW.RequirePremiumAPI(), apiKeyMW.RequireKeyRateLimit(), apiKeyMW.RecordKeyUsage())
+	{
+		sfsKeyGroup.POST("/rotate", sfsHandler.RotateKey)
+		sfsKeyGroup.POST("/enable", sfsHandler.EnableKey)
+		sfsKeyGroup.POST("/disable", sfsHandler.DisableKey)
+		sfsKeyGroup.GET("/info", sfsHandler.GetKeyInfo)
+		sfsKeyGroup.POST("/info", sfsHandler.UpdateKeyInfo)
 	}
 
 	// ── File-server mounts (WebDAV, premium) ─────────────────────────────────
 	// Lives at the router root (not /api/v1) so mount URLs stay short:
 	// https://<host>/dav/<token>. Authenticated per request via HTTP Basic
 	// against Keycloak — never the session cookie. Upload/download only.
-	davHandler.Register(r, mw.APIRateLimit())
+	davHandler.Register(r, failures.Middleware(), mw.APIRateLimit())
 
 	// ── Auth — rate-limited, no JWT required ─────────────────────────────────
 	// Logout is the exception: it requires a valid session to invalidate.
@@ -514,6 +552,12 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 		authGroup.POST("/social/link", authHandler.SocialLinkConfirm)
 	}
 
+	// Handoff redeem: called by a sub-application's backend, not by browsers,
+	// so it sits outside authGroup (whose 10 req/min per-IP bucket would throttle
+	// every sign-in once they share the backend's address). Authenticated by
+	// X-Handoff-Secret; nginx answers 404 for it on the public vhost.
+	v1.POST("/auth/handoff/redeem", mw.APIRateLimit(), handoffHandler.Redeem)
+
 	// ── Mobile auth — token-based (no session cookie) ─────────────────────
 	mobileAuthGroup := v1.Group("/mobile/auth")
 	mobileAuthGroup.Use(mw.RateLimit())
@@ -528,12 +572,14 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 	// RequireAuth validates the token; if the access token is expired it
 	// transparently refreshes it via the refresh token before continuing.
 	protected := v1.Group("")
-	protected.Use(mw.RequireAuth(), mw.APIRateLimit(), func(c *gin.Context) {
+	protected.Use(mw.RequireAuth(), failures.Middleware(), mw.APIRateLimit(), func(c *gin.Context) {
 		c.Next()
 		apiCounter.RecordRequest(c.Writer.Status() >= 500)
 	})
 	{
 		protected.GET("/me", h.Me)
+		// Mint a one-time code for "sign in on Apollo, then return" to a sub-app.
+		protected.POST("/auth/handoff", handoffHandler.Create)
 		// Provisions the app-side user record after a brokered (Keycloak IdP)
 		// login. Lives here (not in mobileAuthGroup) because it requires a valid
 		// brokered access token, which RequireAuth validates.
@@ -642,6 +688,9 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 		protected.POST("/me/api-keys", h.CreateAPIKey)
 		protected.PATCH("/me/api-keys/:id", h.UpdateAPIKey)
 		protected.DELETE("/me/api-keys/:id", h.RevokeAPIKey)
+		protected.POST("/me/api-keys/:id/rotate", h.RotateAPIKey)
+		protected.PUT("/me/api-keys/:id/disabled", h.SetAPIKeyDisabled)
+		protected.GET("/me/api-keys/:id/usage", h.GetAPIKeyUsage)
 
 		// File-server mount links (premium WebDAV feature). Premium users
 		// only; non-premium callers receive 402 from the handler. The DAV
@@ -728,6 +777,7 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 			premiumGroup.GET("/folders/:folder_id/media/ids", h.GetMediaFolderFileIDs)
 			premiumGroup.PUT("/me/preferences", h.UpdatePreferences)
 			premiumGroup.PUT("/me/preferences/backup-reminder", h.UpdateBackupReminderPreference)
+			premiumGroup.PUT("/me/preferences/api-key-grace", h.UpdateAPIKeyGracePreference)
 			premiumGroup.POST("/collections/:collection_id/items/:file_id", h.CopyFileToCollection)
 			premiumGroup.PATCH("/collections/:collection_id/items/:file_id/move", h.MoveCollectionItem)
 			premiumGroup.DELETE("/collections/:collection_id/items/:file_id", h.RemoveFileFromCollection)
@@ -766,6 +816,8 @@ func setupRouter(cfg Config, queries *db.Queries, oidcVerifier *oidc.IDTokenVeri
 		{
 			adminGroup.GET("/users", adminHandler.GetUsers)
 			adminGroup.GET("/users/search", adminHandler.SearchUsers)
+			adminGroup.GET("/users/duplicates", adminHandler.ListDuplicateUsers)
+			adminGroup.POST("/users/duplicates/reconcile", adminHandler.ReconcileDuplicateUsers)
 			adminGroup.GET("/users/:user_id", adminHandler.GetUser)
 			adminGroup.PATCH("/users/:user_id/quota", adminHandler.UpdateUserQuota)
 			adminGroup.PATCH("/users/:user_id/username", adminHandler.UpdateUsername)

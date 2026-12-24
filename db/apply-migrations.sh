@@ -77,4 +77,25 @@ for f in "${files[@]}"; do
   echo "  → $(basename "$f")"
   run_psql -f - < "$f"
 done
+
+# ── API login password ──────────────────────────────────────────────────────
+# 067_api_db_roles.sql creates the apollo_api login role (non-superuser) that
+# the api and node-metrics-ingest services connect as. Its password lives only
+# in .env (POSTGRES_API_PASSWORD), so it is (re)applied here on every run —
+# which is also how a changed password is rolled out. It is sent over stdin,
+# never on a command line (docker exec arguments are visible in `ps`), inside
+# a dollar-quoted literal with a random tag so any character is safe.
+if [[ -n "${POSTGRES_API_PASSWORD:-}" ]]; then
+  tag="pw_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  if [[ "$POSTGRES_API_PASSWORD" == *"\$$tag\$"* ]]; then
+    echo "POSTGRES_API_PASSWORD contains an unusable sequence — pick another password." >&2
+    exit 1
+  fi
+  echo "  → setting the apollo_api login password (POSTGRES_API_PASSWORD)"
+  printf 'ALTER ROLE apollo_api WITH LOGIN PASSWORD $%s$%s$%s$;\n' "$tag" "$POSTGRES_API_PASSWORD" "$tag" \
+    | run_psql -q -f - >/dev/null
+else
+  echo "  ! POSTGRES_API_PASSWORD is not set — the apollo_api role has no password, so the api" >&2
+  echo "    cannot log in as it. Add it to .env (./deploy.sh update generates one) and re-run." >&2
+fi
 echo "Done. All migrations applied (idempotent — safe to re-run)."

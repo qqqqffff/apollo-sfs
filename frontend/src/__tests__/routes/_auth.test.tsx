@@ -1,5 +1,5 @@
 import React from 'react'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 const mockNavigate = jest.fn()
@@ -32,8 +32,10 @@ jest.mock('../../api/me', () => ({
   meQueryOptions: { queryKey: ['me'], queryFn: jest.fn() },
 }))
 
+const mockCreateHandoff = jest.fn()
 jest.mock('../../api/auth', () => ({
   logout: jest.fn(),
+  createHandoff: (...a: unknown[]) => mockCreateHandoff(...a),
 }))
 
 jest.mock('../../components/DeleteConfirmModal', () => ({
@@ -187,5 +189,56 @@ describe('_auth layout nav', () => {
     renderNav({ username: 'alice' })
     fireEvent.click(screen.getByTitle(/exit impersonation/i))
     expect(mockClearImpersonation).toHaveBeenCalledTimes(1)
+  })
+})
+
+
+describe('_auth layout — resuming a sign-in handoff after a social sign-in', () => {
+  const RETURN = 'https://budjit.apollo-sfs.com/auth/callback'
+  const assign = jest.fn()
+  const realLocation = window.location
+
+  beforeEach(() => {
+    sessionStorage.clear()
+    assign.mockReset()
+    mockCreateHandoff.mockReset()
+    Object.defineProperty(window, 'location', { configurable: true, value: { assign } })
+  })
+  afterAll(() => Object.defineProperty(window, 'location', { configurable: true, value: realLocation }))
+
+  test('a remembered, valid return target is handed a code and the browser is sent back', async () => {
+    sessionStorage.setItem('apollo_pending_handoff', JSON.stringify({ url: RETURN, at: Date.now() }))
+    mockCreateHandoff.mockResolvedValue({ code: 'from-social' })
+    await act(async () => { renderNav({ username: 'alice' }) })
+    await waitFor(() => expect(assign).toHaveBeenCalledTimes(1))
+    const target = new URL(assign.mock.calls[0][0])
+    expect(target.origin + target.pathname).toBe(RETURN)
+    expect(target.searchParams.get('code')).toBe('from-social')
+    expect(mockCreateHandoff).toHaveBeenCalledWith('budjit')
+    expect(sessionStorage.getItem('apollo_pending_handoff')).toBeNull()
+  })
+
+  test('a tampered or expired target is ignored', async () => {
+    sessionStorage.setItem('apollo_pending_handoff', JSON.stringify({ url: 'https://evil.com/cb', at: Date.now() }))
+    await act(async () => { renderNav({ username: 'alice' }) })
+    expect(mockCreateHandoff).not.toHaveBeenCalled()
+    sessionStorage.setItem('apollo_pending_handoff', JSON.stringify({ url: RETURN, at: Date.now() - 16 * 60_000 }))
+    await act(async () => { renderNav({ username: 'alice' }) })
+    expect(mockCreateHandoff).not.toHaveBeenCalled()
+    expect(assign).not.toHaveBeenCalled()
+  })
+
+  test('nothing happens for a normal visit', async () => {
+    await act(async () => { renderNav({ username: 'alice' }) })
+    expect(mockCreateHandoff).not.toHaveBeenCalled()
+  })
+
+  test('if the API refuses, the user stays on Apollo SFS (no navigation away)', async () => {
+    sessionStorage.setItem('apollo_pending_handoff', JSON.stringify({ url: RETURN, at: Date.now() }))
+    mockCreateHandoff.mockRejectedValue(new Error('403'))
+    await act(async () => { renderNav({ username: 'alice' }) })
+    await waitFor(() => expect(mockCreateHandoff).toHaveBeenCalled())
+    expect(assign).not.toHaveBeenCalled()
+    expect(screen.queryByText(/Signing you in/)).not.toBeInTheDocument()
   })
 })

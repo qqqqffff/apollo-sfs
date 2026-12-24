@@ -57,6 +57,7 @@ sudo ./deploy.sh restart   # restart this node's services + health check (+ hear
 sudo ./deploy.sh update    # drift report, then review/update/repair every deployed resource
 ./deploy.sh release        # build + push images and redeploy (the original deploy.sh;
                            # ./deploy.sh --services …, --deploy-only, --migrate still work)
+sudo ./deploy.sh subapp budjit deploy   # a sub-application from a sibling repo (lib/subapp.sh)
 ./deploy.sh --test …       # any of the above, changing nothing (prints mutations, diffs files)
 ```
 
@@ -123,7 +124,8 @@ All secrets live in `.env` (never commit this file). Key groups:
 
 | Prefix | Purpose |
 |--------|---------|
-| `POSTGRES_APP_*` | App PostgreSQL credentials |
+| `POSTGRES_APP_*` | App PostgreSQL bootstrap (superuser) credentials — migrations/backups only, not given to any service |
+| `POSTGRES_API_PASSWORD` | Password of `apollo_api`, the non-superuser role `api` and `node-metrics-ingest` log in as (set on the role by `db/apply-migrations.sh`; see `db/CLAUDE.md` → Database roles) |
 | `POSTGRES_KC_*` | Keycloak PostgreSQL credentials |
 | `MINIO_*` | MinIO root credentials and bucket name |
 | `KEYCLOAK_*` | Realm, client, admin, and public URL |
@@ -135,6 +137,7 @@ All secrets live in `.env` (never commit this file). Key groups:
 | `CLOUDFLARE_*` | API token (DDNS), Turnstile site/secret keys |
 | `SENDGRID_*` | SMTP password (via Postfix relay) and inbound webhook secret |
 | `SFS_API_KEY_PEPPER` | Pepper mixed into argon2id API key hashes |
+| `HANDOFF_BUDJIT_SECRET` | Shared secret Budj.It's backend sends (`X-Handoff-Secret`) to redeem a sign-in handoff code. Generated silently by `deploy.sh` (env.catalog kind `auto`); Budj.It's own deploy reads it from this `.env`. Empty disables the handoff — see `docs/auth_handoff.md` |
 | `RECOGNITION_*` | AI recognition sidecar: shared token, CPU/RAM pool limits, clustering thresholds (see `docs/ai_recognition_setup.md`) |
 | `VITE_MS_CLIENT_ID` | Azure AD app (client) ID for the email backup's Microsoft sign-in. Build-time only: deploy.sh passes it to the frontend image build (`--build-arg`), where Vite inlines it into the bundle |
 | `TZ` | IANA time zone (e.g. `America/New_York`) for the `api` container's local clock. Used by the daily MinIO/Postgres reconciliation heartbeat, which fires at 4am in this zone — see `docs/storage_reconciliation.md`. Defaults to UTC if unset |
@@ -167,3 +170,6 @@ Docker logging uses the JSON file driver with rotation (10 MB max, 3 files). Ngi
 - `docs/storage_reconciliation.md` — MinIO <-> Postgres reconciliation: drift sources, the daily 4am-local heartbeat, and the admin endpoints for it
 - `docs/drive_benchmark_setup.md` — on-demand fast (NVMe) vs standard (HDD) drive speed benchmark: how the trigger reaches node-agent, the writable scratch-directory host setup, the sequential + random-access (`O_DIRECT`, page-cache-bypassing) methodology, live per-node/per-disk progress reporting, and the promo blog post/cards it feeds
 - `docs/upload_bandwidth_fairness.md` — fair per-user upload speed cap: budget derived automatically from the periodic WAN speed test (no manual config), the live reserve/user-count split, "clean sample" gating against active uploads, and where it hooks into the request body
+- `docs/auth_handoff.md` — "sign in on Apollo, then return" handoff for sub-applications (Budj.It): the `/login?return=` allow-list, the one-time code endpoints (`POST /auth/handoff`, server-to-server `POST /auth/handoff/redeem`), the shared secret, and the social-sign-in caveats
+- `docs/app_design_guidelines.md` — shared design tokens, components and navbar/Apps-menu contract so sub-applications match Apollo SFS
+- `docs/duplicate_accounts.md` — why users got duplicated (Keycloak lower-cases usernames/emails; a premium subscriber's rename half-failed), how login now heals instead of duplicating, and the admin Users page "Reconcile duplicates" merge (re-encryption, quota rules, undo ledger)

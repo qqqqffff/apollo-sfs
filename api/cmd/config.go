@@ -1,17 +1,24 @@
 package main
 
 import (
-	"fmt"
 	"log"
 	"os"
 	"strconv"
 	"strings"
+
+	"apollo-sfs.com/api/db"
 )
 
 type Config struct {
 	Port string
 
 	DatabaseDSN string
+	// DatabaseUser is the role DatabaseDSN logs in as; DatabaseLegacy is true
+	// when that is the bootstrap superuser (POSTGRES_API_PASSWORD unset).
+	DatabaseUser   string
+	DatabaseLegacy bool
+	// DatabaseRLSRole is the role ForUser transactions switch to.
+	DatabaseRLSRole string
 
 	KeycloakInternalURL string
 	// KeycloakPublicURL is Keycloak's browser-facing origin. Server-to-server
@@ -59,6 +66,12 @@ type Config struct {
 	// SessionKey is the secret used to sign and encrypt the session cookie.
 	// Must be 32 or 64 bytes (AES-128 or AES-256). Set via SESSION_KEY env var.
 	SessionKey string
+
+	// HandoffBudjitSecret is the shared secret Budj.It's backend presents (header
+	// X-Handoff-Secret) to redeem a sign-in handoff code. Empty disables the
+	// handoff for that audience (and the redeem endpoint, when no audience is
+	// configured). See docs/auth_handoff.md.
+	HandoffBudjitSecret string
 
 	// Cloudflare Turnstile — used to protect the interest form from bots.
 	// Get keys at https://dash.cloudflare.com/?to=/:account/turnstile
@@ -183,16 +196,17 @@ func loadConfig() Config {
 	paypalClientSecret := getEnv("PAYPAL_CLIENT_SECRET", "")
 	paypalWebhookID := getEnv("PAYPAL_WEBHOOK_ID", "")
 
+	dsn, dbUser, dbLegacy, err := db.AppDSN(os.Getenv)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+
 	return Config{
-		Port: getEnv("PORT", "8080"),
-		DatabaseDSN: fmt.Sprintf(
-			"host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-			requireEnv("POSTGRES_APP_HOST"),
-			getEnv("POSTGRES_APP_PORT", "5432"),
-			requireEnv("POSTGRES_APP_USER"),
-			requireEnv("POSTGRES_APP_PASSWORD"),
-			requireEnv("POSTGRES_APP_DB"),
-		),
+		Port:            getEnv("PORT", "8080"),
+		DatabaseDSN:     dsn,
+		DatabaseUser:    dbUser,
+		DatabaseLegacy:  dbLegacy,
+		DatabaseRLSRole: getEnv("POSTGRES_RLS_ROLE", db.DefaultRLSRole),
 
 		KeycloakInternalURL:  requireEnv("KEYCLOAK_INTERNAL_URL"),
 		KeycloakPublicURL:    requireHTTPSURL("KEYCLOAK_PUBLIC_URL"),
@@ -229,6 +243,8 @@ func loadConfig() Config {
 		DiskStatsDriveLabel:      getEnv("DISK_STATS_DRIVE_LABEL", ""),
 
 		SessionKey: requireEnv("SESSION_KEY"),
+
+		HandoffBudjitSecret: getEnv("HANDOFF_BUDJIT_SECRET", ""),
 
 		TurnstileSecretKey: requireEnv("CLOUDFLARE_TURNSTILE_SECRET_KEY"),
 		TurnstileSiteKey:   requireEnv("CLOUDFLARE_TURNSTILE_SITE_KEY"),

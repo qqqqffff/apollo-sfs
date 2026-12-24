@@ -55,7 +55,7 @@ function makeDragEvent(dataTransfer = makeDataTransfer(), defaultPrevented = fal
   return {
     preventDefault: jest.fn(),
     dataTransfer,
-    currentTarget: { contains: jest.fn().mockReturnValue(false) },
+    currentTarget: Object.assign(new EventTarget(), { contains: jest.fn().mockReturnValue(false) }),
     relatedTarget: null,
     defaultPrevented,
   } as unknown as React.DragEvent
@@ -103,6 +103,27 @@ describe('getFileDragHandlers', () => {
     act(() => result.current.getFileDragHandlers(FILE).onDragEnd())
     expect(result.current.draggingFileId).toBeNull()
     expect(result.current.dragOverFolderId).toBeNull()
+  })
+
+  // A hover-open navigation unmounts the source row; React never sees the
+  // detached node's dragend, so a native listener on the node must end it.
+  it('clears drag state from a native dragend on the (possibly detached) source node', async () => {
+    const { result } = renderHook(() => useFileDrag(jest.fn(), jest.fn()))
+    const e = makeDragEvent()
+    act(() => result.current.getFileDragHandlers(FILE).onDragStart(e))
+    await flushDragStart()
+    expect(result.current.draggingFileId).toBe('f1')
+    act(() => { (e.currentTarget as EventTarget).dispatchEvent(new Event('dragend')) })
+    expect(result.current.draggingFileId).toBeNull()
+  })
+
+  it('clears drag state on a document-level drop', async () => {
+    const { result } = renderHook(() => useFileDrag(jest.fn(), jest.fn()))
+    act(() => result.current.getFileDragHandlers(FILE).onDragStart(makeDragEvent()))
+    await flushDragStart()
+    expect(result.current.draggingFileId).toBe('f1')
+    act(() => { document.dispatchEvent(new Event('drop')) })
+    expect(result.current.draggingFileId).toBeNull()
   })
 })
 

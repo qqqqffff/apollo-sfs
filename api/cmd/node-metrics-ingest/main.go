@@ -9,7 +9,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -31,22 +30,27 @@ func main() {
 		log.Fatal("node-metrics-ingest: NODE_AGENT_TOKEN is required")
 	}
 
-	dsn := fmt.Sprintf(
-		"host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-		requireEnv("POSTGRES_APP_HOST"),
-		envOr("POSTGRES_APP_PORT", "5432"),
-		requireEnv("POSTGRES_APP_USER"),
-		requireEnv("POSTGRES_APP_PASSWORD"),
-		requireEnv("POSTGRES_APP_DB"),
-	)
+	// Logs in as the non-superuser apollo_api role (POSTGRES_API_PASSWORD), the
+	// same as the api service; see db/migrations/067_api_db_roles.sql.
+	dsn, dbUser, legacy, err := db.AppDSN(os.Getenv)
+	if err != nil {
+		log.Fatalf("node-metrics-ingest: %v", err)
+	}
 
 	pool, err := db.Connect(dsn)
 	if err != nil {
-		log.Fatalf("node-metrics-ingest: database connection failed: %v", err)
+		log.Fatalf("node-metrics-ingest: database connection failed (as %s): %v", dbUser, err)
 	}
 	defer pool.Close()
 
 	queries := db.New(pool)
+	if legacy {
+		// Only logs: this service never touches the RLS tables, so a stack
+		// whose .env predates POSTGRES_API_PASSWORD keeps ingesting.
+		_ = queries.SetupRoles(context.Background(), "node-metrics-ingest", "", false)
+	} else if r, err := queries.CurrentRole(context.Background()); err == nil && r.Superuser {
+		log.Fatalf("node-metrics-ingest: login role %q is a superuser", r.User)
+	}
 	ingestSvc := services.NewNodeIngestService(queries)
 	handler := nodeagent.NewHandler(ingestSvc, token)
 
@@ -90,12 +94,4 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
-}
-
-func requireEnv(key string) string {
-	v := os.Getenv(key)
-	if v == "" {
-		log.Fatalf("node-metrics-ingest: required environment variable %q is not set", key)
-	}
-	return v
 }

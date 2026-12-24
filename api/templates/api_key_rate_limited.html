@@ -1,0 +1,55 @@
+{{/*
+  Template name : "api_key_rate_limited"
+  Trigger       : An SFS API key with the rate-limit alarm on received a 429.
+                  At most one email per key per hour.
+  Data fields   :
+    AppName, AppURL, Email string
+    KeyName, KeyPrefix     string
+    LimitPerMin int
+    At          string — mm-dd-yyyy hh:mm UTC
+    ManageURL   string
+*/}}
+{{define "api_key_rate_limited"}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <title>API key rate limit reached — {{.AppName}}</title>
+</head>
+<body>
+  <div class="email-wrapper">
+    <div class="email-card">
+
+      {{template "header" .}}
+
+      <div class="email-body">
+        <h1>Your API key hit its rate limit</h1>
+        <p>
+          At <strong>{{.At}}</strong>, requests made with the API key
+          <strong>{{.KeyName}}</strong> (<code>sfs_{{.KeyPrefix}}_…</code>) went over
+          its limit of <strong>{{.LimitPerMin}} requests per minute</strong> and were
+          rejected with HTTP 429.
+        </p>
+
+        <div class="alert alert-warning">
+          If this traffic is expected, raise the key's rate limit. If it isn't,
+          check what is using the key — and disable or rotate it if you think its
+          secret has leaked.
+        </div>
+
+        <div class="btn-wrapper">
+          <a href="{{.ManageURL}}" class="btn-primary">Manage API keys</a>
+        </div>
+
+        <p>We send at most one of these alerts per key per hour.</p>
+      </div>
+
+      {{template "footer" .}}
+
+    </div>
+  </div>
+</body>
+</html>
+{{end}}

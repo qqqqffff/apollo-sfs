@@ -78,6 +78,8 @@ Password reset is owned by the app end to end (`routes/auth/forgot_password.go`,
 
 Connecting a provider to an account that already exists (profile page → "Linked accounts" → Connect) is `POST /me/social/link`. It takes the identity three ways: a provider ID token (`token` — what the mobile apps' native SDKs return), a Google server auth code (`server_auth_code`), or a Keycloak authorization code (`code`) for the web, which has no provider SDK and so re-runs the same brokered authorization-code flow the sign-in buttons use. `AuthService.LinkBrokeredIdentity` exchanges that code without provisioning an app user or returning tokens — the caller's session must stay on the account already signed in — then moves the federated identity onto it, refusing (`ErrIdentityClaimed`) if the provider account already belongs to another app account. Note the web flow's `redirect_uri` is the **profile page itself**, not an API callback: the session cookie is `SameSite=Strict`, so it isn't sent on the cross-site redirect back from Keycloak and a callback route would arrive unauthenticated; landing on the SPA lets it forward the code over a same-site XHR that does carry the cookie.
 
+**Sign-in handoff to sub-applications** (`routes/auth/handoff.go`, `routes/services/handoff.go`, `db/auth_handoff.go`, migration 069; full contract in `docs/auth_handoff.md`): `POST /auth/handoff` (in `protected`; body `{audience}`) mints a 60-second single-use code for Budj.It, storing only its SHA-256 plus a `{user_id, username, roles}` snapshot in `auth_handoff_codes`, and rejects a browser `Origin` that isn't `APP_BASE_URL`'s. `POST /auth/handoff/redeem` is called by the sub-app's *backend* (header `X-Handoff-Secret`, constant-time compared against `HANDOFF_BUDJIT_SECRET`), consumes the code atomically and returns only that identity — never a cookie or token; every refusal is the same 401, and it 404s when no secret is configured. It sits on `v1` outside `authGroup` (that group's 10 req/min per-IP bucket would throttle every sign-in once they share one backend address) and nginx answers 404 for it publicly. Audiences exist only while their secret is set (the map in `setupRouter`); expired codes are purged by `HandoffService.PurgeLoop`.
+
 Invite acceptance (`routes/auth/register.go`, `routes/auth/mobile.go`) grants the invitation's realm roles (admin/premium) in Keycloak *before* writing any app DB state or marking the invitation accepted. If that grant fails, `provisionInvitedAppUser` (`routes/services/auth.go`) returns `ErrRoleProvisioningFailed` and the whole request aborts — the invitation stays valid so the recipient can just retry, rather than silently completing with fewer privileges than promised.
 
 ## Admin Role Management & Account Deletion
@@ -86,7 +88,44 @@ The admin Users page can reassign a user's role or permanently delete their acco
 
 - **`PATCH /admin/users/:user_id/role`** (`routes/admin/users_role.go`) moves a user between exactly one of `admin`/`premium`/`user`. Keycloak is the source of truth — `SetAdminRealmRole`/`AddUserToGroupByName`/`RemoveUserFromGroupByName("premium")` grant or revoke the underlying realm role or group — with the `users` table's `is_admin`/`is_premium` columns set alongside for immediate read consistency (the auth middleware resyncs both from the JWT on every request regardless, so a DB-only change would just be overwritten). Demoting a real subscriber away from `premium` cancels their PayPal subscription first — aborting the whole request on a PayPal failure before any Keycloak/DB write lands — and sends a mandatory cancellation email; demoting straight to `user` can also set `block_future_premium` to stop them from immediately re-purchasing. Promoting to `premium` can set an optional `premium_expires_at` for an admin-granted trial. Every change requires a `reason` string, recorded in `role_change_notifications` (`db/role_change_notifications.go`) and surfaced to the affected user as a `role_changed` notification-bell item.
 - **`DELETE /admin/users/:user_id`** (`routes/admin/users_delete.go`) permanently removes an account: cancels any real PayPal subscription, sends the mandatory deletion email (before the row is gone — `email_queue` keeps its own copy of the address), purges files and folders, deletes the Keycloak identity, then deletes the `users` row. Every step but the final row deletion is best-effort/logged rather than a hard failure, mirroring `BanUser`'s tolerance for partial failure.
-- **Premium trial expiry**: `PaymentService.PremiumExpiryLoop` (`routes/services/payment.go`), started from `cmd/main.go` alongside the other background loops, sweeps `premium_expires_at` every 15 minutes and revokes access the same way a manual demotion would once a trial lapses.
+- **Premium trial expiry**: `PaymentService.PremiumExpiryLoop` (`routes/services/payment.go`), started from `cmd/main.go` alongside the other background loops, sweeps `premium_expires_at` every 15 minutes and revokes access the same way a manual demotion would once a trial lapses, writing a `premium.expired` audit entry. Revocation removes both the `premium` group and a directly mapped `premium` realm role: invitations and registration slots grant the role directly, and removing only the group left it in their tokens.
+
+## Identity Canonicalization & Duplicate Accounts
+
+Usernames and emails are stored **lower-cased** (`sanitize.Username`/`Email`),
+the only spelling Keycloak ever puts in a token. Login resolves the app row
+ignoring case and renames a mismatched row in place
+(`AuthService.resolveAppUser`) instead of provisioning a second one; migration
+065 adds case-insensitive unique indexes once no duplicate remains. Duplicates
+created before this are reconciled from the admin Users page
+(`GET /admin/users/duplicates`, `POST /admin/users/duplicates/reconcile` →
+`services.UserReconcileService`), which re-encrypts blobs under the surviving
+row's key and folds the rows together (`db.Queries.MergeUsers`). Any new table
+holding a username must be added to the lists in `db/user_merge.go`;
+`TestIntegrationUserRefsCoverSchema` fails otherwise. See
+`docs/duplicate_accounts.md`.
+
+## Audit Log
+
+`audit_logs` is the per-user trail shown in the admin Users page's audit modal.
+`details` (JSONB) is action-specific:
+
+- **File/folder operations** (`file_uploaded`, `file_renamed`, `file_moved`,
+  `file_deleted`, `folder_*`, `shared_file_uploaded`, `dav.*`, `sfs.delete`/`move`)
+  carry `models.OperationAuditDetails`: `duration_ms`, plus for uploads
+  `size_bytes`, `transfer_ms` (time spent receiving bytes; for chunked uploads
+  the union of chunk-receive intervals, so pauses and parallelism don't skew it)
+  and `avg_speed_bps`.
+- **Failures:** `middleware.FailureAuditor` records every 4xx/5xx a known user
+  hits (`file_upload_failed`, `file_delete_failed`, …, else `request_failed`)
+  with status, route template (never the raw path: some carry tokens), the
+  response's error message, and the internal cause for 5xx (`c.Error(err)`).
+  Identical failures within a minute fold into one entry plus a `repeats`
+  summary. Presigned and WebDAV handlers attribute themselves with
+  `middleware.SetAuditUser`.
+- **Premium:** `premium.granted` / `premium.revoked` / `premium.expired`
+  (subscription ran out, self-billed renewal failed for good, or an admin trial
+  lapsed) carry `models.PremiumAuditDetails`.
 
 ## Encryption Model
 
@@ -166,7 +205,11 @@ runs and can always be repeated.
 
 ## Row-Level Security
 
-All `files` and `folders` queries are executed after calling `db.Queries.ForUser(userID)`, which sets the `app.current_user_id` session variable. PostgreSQL RLS policies on those tables reject any row not owned by the current user, preventing cross-user data leakage even if there is a bug in the application query.
+The API logs in as `apollo_api` — a **non-superuser** with `BYPASSRLS` (migration 067, password `POSTGRES_API_PASSWORD`, DSN built by `db.AppDSN`). `db.Queries.ForUser(userID)` opens a transaction that sets `app.current_user_id` **and** `SET LOCAL ROLE apollo_api_rls` (no `BYPASSRLS`), so inside it the RLS policies on `files`, `folders`, `recognition_*`, etc. really reject other users' rows. The API-key tables are keyed by username: use `ForOwner(ctx, userID, username)` (sets `app.current_username` too).
+
+`users.keycloak_id` (migration 068, refreshed from the token's `sub` on every authenticated request) records the Keycloak id that `files.user_id`/RLS use. Requests authenticated only by an API key (SFS, WebDAV) know just the username, which differs from the id once an account is renamed — resolve it with `db.Queries.ResolveUserID(ctx, username)` (SFS handlers: `h.ownerID`), never `uuid.Parse(username)`. A renamed user who hasn't signed in since 068 gets a 409 asking them to do so once.
+
+Queries on the bare pool still see every row (workers, admin pages, cross-user aggregates need that) — filter by owner in SQL there. Never open `ForUser` for one user and then touch another user's rows. `cmd/main.go` calls `queries.SetupRoles` at startup: it logs the login role and exits if that role is a superuser or can't switch to `apollo_api_rls`. Full role table: `db/CLAUDE.md` → Database roles.
 
 ## Video Transcoding
 
@@ -226,6 +269,29 @@ aborting abandoned incomplete multipart uploads. Every action is recorded in
 `reconciliation_runs`/`reconciliation_findings` (`GET /admin/system/reconciliation`
 shows the latest run). See `docs/storage_reconciliation.md` for the full design,
 including why variant/crop objects are diffed fleet-wide rather than per-drive.
+
+## SFS API Keys
+
+`services.APIKeyService` (`routes/services/api_key.go`, `api_key_lifecycle.go`)
+issues, verifies, rotates, pauses, and meters SFS API keys (migration 066).
+Rotation swaps a new prefix+secret onto the same key row and moves the old
+one into `api_key_retired_secrets` for the owner's grace window
+(`user_preferences.api_key_grace_days`, 0–30, default 14); `Verify` looks a
+prefix up in both. A key past `next_rotation_at` keeps working for the same
+grace window, then gets 401 until rotated. Any secret on borrowed time gets an
+`X-API-Key-Warning: API Key used expires in hh:mm:ss.` header
+(`middleware.RequireAPIKey`). A key paused from the website
+(`disabled_via = 'web'`) can only be resumed there, never via
+`POST /sfs/api-key/enable`. Per-minute usage is buffered in memory and flushed
+to `api_key_usage` every 15s; `NotificationLoop` (started in `cmd/main.go`)
+sends rotation-due and weekly-usage emails and prunes old rows. Key
+self-management routes (`/sfs/api-key/rotate|enable|disable|info`) live in
+`routes/sfs/key_management.go`; the website's are under `/me/api-keys`.
+
+Key operations run in `ForOwner` transactions (RLS-enforced) **and** check
+ownership in code (`services.ownedKey`, `db.ListAPIKeys(username)`), because
+the bare pool — used by `Verify`, usage flushing and the notification loop —
+bypasses RLS.
 
 ## Real-Time Metrics
 
@@ -293,6 +359,7 @@ The old `api/Dockerfile.test` sidecar image and its `cmd/testserver` entrypoint 
 | `GOOGLE_WEB_CLIENT_ID` / `_OAUTH_CLIENT_SECRET` | Google OAuth for social login |
 | `CLOUDFLARE_TURNSTILE_SECRET_KEY` | Server-side Turnstile verification |
 | `SFS_API_KEY_PEPPER` | Mixed into argon2id hashes for SFS API keys |
+| `HANDOFF_BUDJIT_SECRET` | Shared secret for the Budj.It sign-in handoff redeem endpoint; empty disables the handoff (`docs/auth_handoff.md`) |
 | `QUOTA_WARNING_THRESHOLD_PERCENT` | Triggers quota warning emails |
 | `RECOGNITION_URL` / `RECOGNITION_TOKEN` | AI recognition sidecar endpoint + shared secret (empty URL disables the feature) |
 | `RECOGNITION_CONCURRENCY` / `RECOGNITION_MAX_KEYFRAMES` | Worker parallelism and video frame sampling |
